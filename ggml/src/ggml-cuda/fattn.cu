@@ -924,7 +924,7 @@ half * ggml_cuda_fattn_get_f16_scratch(int device, size_t nbytes, cudaStream_t s
             CUmemAllocationProp prop = {};
             prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
             prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-            prop.location.id = device;
+            prop.location.id = dev_info.physical_device;
             CUmemGenericAllocationHandle handle;
             CU_CHECK(cuMemCreate(&handle, grow, &prop, 0));
 
@@ -934,7 +934,7 @@ half * ggml_cuda_fattn_get_f16_scratch(int device, size_t nbytes, cudaStream_t s
 
             CUmemAccessDesc access = {};
             access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-            access.location.id = device;
+            access.location.id = dev_info.physical_device;
             access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
             CU_CHECK(cuMemSetAccess(start_ptr, grow, &access, 1));
 

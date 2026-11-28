@@ -1212,7 +1212,9 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         const int kb0_stop,
         const int kb0_max,
         const int32_t * const __restrict__ causal_q_pos,
-        const int32_t * const __restrict__ causal_k_pos) {
+        const int32_t * const __restrict__ causal_k_pos,
+        float2 * const __restrict__ chunk_meta,
+        const int32_t chunk_flags) {
 #if defined(VOLTA_MMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
     //In this kernel Q, K, V are matrices while i, j, k are matrix indices.
 
@@ -1701,8 +1703,9 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
 #pragma unroll
             for (int imeta = 0; imeta < nmeta; ++imeta) {
                 if (np*cols_per_warp >= warp_size || threadIdx.x < np*cols_per_warp) {
-                    // Combined KQ max scale + rowsum.
+                    // Combined KQ max scale + rowsum, plus KQ_cmn in spare padding slot [2].
                     meta_ptr[imeta * warp_size * tile_stride/2] = make_float2(KQ_cms[imeta], KQ_crs);
+                    ((float *) &meta_ptr[imeta * warp_size * tile_stride/2])[2] = KQ_cmn;
                 }
             }
 
@@ -1832,15 +1835,45 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
                             dstk_val.y += dstk_val_add.y*KQ_crs;
                         }
 
-                        if (!needs_fixup && !is_fixup) {
-                            const float KQ_rowsum_j = meta_j[1];
-                            dstk_val.x = fattn_normalize(dstk_val.x, KQ_rowsum_j);
-                            dstk_val.y = fattn_normalize(dstk_val.y, KQ_rowsum_j);
-                        }
-
                         if (is_fixup) {
                             dstk_fixup_data[jc_dst*(DV/2) + k00 + k] = dstk_val;
+                        } else if (!needs_fixup && chunk_meta != nullptr) {
+                            const bool is_first = (chunk_flags & 1) != 0;
+                            const bool is_last  = (chunk_flags & 2) != 0;
+                            const float cur_max    = np == 1 ? meta_j[0] : meta_j[2];
+                            const float cur_rowsum = meta_j[1];
+                            const size_t out_idx   = (size_t) ((jt*ncols1 + j_dst)*ne02 + c_dst);
+
+                            float2 merged_val    = dstk_val;
+                            float  merged_rowsum = cur_rowsum;
+                            if (!is_first) {
+                                const float2 old_meta = chunk_meta[out_idx];
+                                const float2 old_val  = dstk[out_idx*(DV/2) + k00 + k];
+                                if (merged_rowsum == 0.0f) {
+                                    merged_val    = old_val;
+                                    merged_rowsum = old_meta.y;
+                                } else if (old_meta.y > 0.0f) {
+                                    const float max_new   = fmaxf(old_meta.x, cur_max);
+                                    const float diff_old  = old_meta.x - max_new;
+                                    const float diff_cur  = cur_max    - max_new;
+                                    const float scale_old = diff_old >= SOFTMAX_FTZ_THRESHOLD ? expf(diff_old) : 0.0f;
+                                    const float scale_cur = diff_cur >= SOFTMAX_FTZ_THRESHOLD ? expf(diff_cur) : 0.0f;
+                                    merged_val.x  = scale_old*old_val.x + scale_cur*merged_val.x;
+                                    merged_val.y  = scale_old*old_val.y + scale_cur*merged_val.y;
+                                    merged_rowsum = scale_old*old_meta.y + scale_cur*merged_rowsum;
+                                }
+                            }
+                            if (is_last) {
+                                merged_val.x = fattn_normalize(merged_val.x, merged_rowsum);
+                                merged_val.y = fattn_normalize(merged_val.y, merged_rowsum);
+                            }
+                            dstk[out_idx*(DV/2) + k00 + k] = merged_val;
                         } else {
+                            if (!needs_fixup) {
+                                const float KQ_rowsum_j = meta_j[1];
+                                dstk_val.x = fattn_normalize(dstk_val.x, KQ_rowsum_j);
+                                dstk_val.y = fattn_normalize(dstk_val.y, KQ_rowsum_j);
+                            }
                             dstk[((jt*ncols1 + j_dst)*ne02 + c_dst)*(DV/2) + k00 + k] = dstk_val;
                         }
                     }
@@ -1851,11 +1884,49 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
             __syncthreads();
         }
     }
+
+    if (!needs_fixup && !is_fixup && chunk_meta != nullptr && (chunk_flags & 2) == 0) {
+        __syncthreads();
+        if (np == 1 || threadIdx.y % np == 0) {
+            const int tid_w  = (threadIdx.y / np) * warp_size + threadIdx.x;
+            const int nthr_w = (nwarps / np) * warp_size;
+            const bool is_first = (chunk_flags & 1) != 0;
+            for (int jc_dst = tid_w; jc_dst < ncols; jc_dst += nthr_w) {
+                const int j_dst = jc_dst / ncols2;
+                const int c_dst = jc_dst % ncols2;
+                if ((ncols1 > 1 && jt*ncols1 + j_dst >= int(ne01.z)) || (ncols2 > 1 && zt_gqa*ncols2 + c_dst >= gqa_ratio)) {
+                    continue;
+                }
+                const int jc_tile_K = (jc_dst/cols_per_warp)*(np*cols_per_warp) + jc_dst % cols_per_warp;
+                const float * meta_j = (const float *) tile_Q + jc_tile_K*tile_stride + nbatch_combine;
+                const float cur_max    = np == 1 ? meta_j[0] : meta_j[2];
+                const float cur_rowsum = meta_j[1];
+                const size_t out_idx   = (size_t) ((jt*ncols1 + j_dst)*ne02 + c_dst);
+                if (is_first) {
+                    chunk_meta[out_idx] = make_float2(cur_max, cur_rowsum);
+                } else {
+                    const float2 old_meta = chunk_meta[out_idx];
+                    if (cur_rowsum == 0.0f) {
+                        // keep old_meta
+                    } else if (old_meta.y == 0.0f) {
+                        chunk_meta[out_idx] = make_float2(cur_max, cur_rowsum);
+                    } else {
+                        const float max_new   = fmaxf(old_meta.x, cur_max);
+                        const float diff_old  = old_meta.x - max_new;
+                        const float diff_cur  = cur_max    - max_new;
+                        const float scale_old = diff_old >= SOFTMAX_FTZ_THRESHOLD ? expf(diff_old) : 0.0f;
+                        const float scale_cur = diff_cur >= SOFTMAX_FTZ_THRESHOLD ? expf(diff_cur) : 0.0f;
+                        chunk_meta[out_idx] = make_float2(max_new, scale_old*old_meta.y + scale_cur*cur_rowsum);
+                    }
+                }
+            }
+        }
+    }
 #else
     GGML_UNUSED_VARS(Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, dstk, dstk_fixup,
         scale, slope, logit_softcap, ne01, ne02, gqa_ratio,
         stride_Q1, stride_Q2, stride_K, stride_V, stride_mask,
-        jt, kb0_start, kb0_stop, kb0_max);
+        jt, kb0_start, kb0_stop, kb0_max, causal_q_pos, causal_k_pos, chunk_meta, chunk_flags);
     NO_DEVICE_CODE;
 #endif // defined(VOLTA_MMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
 }
@@ -1906,6 +1977,8 @@ static __global__ void flash_attn_ext_f16(
     const half   * GGML_CUDA_RESTRICT mask           = mask_ptr;
     const int32_t * GGML_CUDA_RESTRICT causal_q_pos  = bias.causal_q_pos;
     const int32_t * GGML_CUDA_RESTRICT causal_k_pos  = bias.causal_k_pos;
+    float2        * GGML_CUDA_RESTRICT chunk_meta    = bias.chunk_meta;
+    const int32_t                      chunk_flags   = bias.chunk_flags;
     const float  * GGML_CUDA_RESTRICT sinks          = sinks_ptr;
     // sparse: one index list per (sequence, query tile), the live count of each list follows the lists
     const int  * GGML_CUDA_RESTRICT sparse_indices = use_sparse ? KV_max_ptr : nullptr;
@@ -2027,17 +2100,18 @@ static __global__ void flash_attn_ext_f16(
         }
         const int kb0_max = rotate && KV_max ? KV_max[sequence*iter_j + jt] / nbatch_fa : iter_k;
         const int kb0_rot = rotate ? (kbc - kbc_tile) % iter_k : kb0_start;
+        float2 * chunk_meta_k = chunk_meta ? chunk_meta + (sequence*ne01.z*ne02 + zt_Q) : nullptr;
         constexpr bool is_fixup = false; // All but (potentially) the last iterations write their data to dst rather than the fixup buffer.
         if (kb0_start == 0) {
             constexpr bool needs_fixup = false; // CUDA block is working on an entire tile.
             flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, T_K, T_V>
                 (Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
-                 ne01, ne02, gqa_ratio, ne11, s01, s02, s11, stride_V, s31, jt, zt_gqa, kb0_rot, kb0_rot + kb0_stop - kb0_start, kb0_max, causal_q_pos, causal_k_pos);
+                 ne01, ne02, gqa_ratio, ne11, s01, s02, s11, stride_V, s31, jt, zt_gqa, kb0_rot, kb0_rot + kb0_stop - kb0_start, kb0_max, causal_q_pos, causal_k_pos, chunk_meta_k, chunk_flags);
         } else {
             constexpr bool needs_fixup = true; // CUDA block is missing the beginning of a tile.
             flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, T_K, T_V>
                 (Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
-                 ne01, ne02, gqa_ratio, ne11, s01, s02, s11, stride_V, s31, jt, zt_gqa, kb0_rot, kb0_rot + kb0_stop - kb0_start, kb0_max, causal_q_pos, causal_k_pos);
+                 ne01, ne02, gqa_ratio, ne11, s01, s02, s11, stride_V, s31, jt, zt_gqa, kb0_rot, kb0_rot + kb0_stop - kb0_start, kb0_max, causal_q_pos, causal_k_pos, nullptr, 0);
         }
 
         kbc += iter_k;
@@ -2085,7 +2159,7 @@ static __global__ void flash_attn_ext_f16(
     constexpr bool needs_fixup = false;
     flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, T_K, T_V>
         (Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
-         ne01, ne02, gqa_ratio, ne11, s01, s02, s11, stride_V, s31, jt, zt_gqa, kb0_rot, kb0_rot + kb0_stop - kb0_start, kb0_max, causal_q_pos, causal_k_pos);
+         ne01, ne02, gqa_ratio, ne11, s01, s02, s11, stride_V, s31, jt, zt_gqa, kb0_rot, kb0_rot + kb0_stop - kb0_start, kb0_max, causal_q_pos, causal_k_pos, nullptr, 0);
 #else
     GGML_UNUSED_VARS(Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, KV_max_ptr, KV_rows_ptr, dst_ptr, dst_meta_ptr, scale,
         max_bias, m0, m1, n_head_log2, logit_softcap,
