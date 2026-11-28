@@ -26,9 +26,11 @@ struct fattn_indexed_bias {
     int64_t n_bins;
     int64_t n_keys;
     int64_t query_stride;
+    const int32_t * causal_q_pos;
+    const int32_t * causal_k_pos;
 
     __device__ fattn_indexed_bias for_head(int64_t first_query, int head) const {
-        return {table + first_query*query_stride + head*n_bins, indices + first_query*n_keys, n_bins, n_keys, query_stride};
+        return {table + first_query*query_stride + head*n_bins, indices + first_query*n_keys, n_bins, n_keys, query_stride, causal_q_pos, causal_k_pos};
     }
 
     __device__ float add(float mask, int query, int key) const {
@@ -81,8 +83,8 @@ struct ggml_cuda_flash_attn_ext_f16_extra_data {
     uintptr_t end;
 };
 
-// per-device shared F16 scratch for on-the-fly K=V RoPE (avoids duplicating 640 MiB across target and MTP contexts)
-half * ggml_cuda_fattn_get_k_eq_v_scratch(int device, size_t nbytes, cudaStream_t stream);
+// per-device shared F16 scratch for FA K/V dequantization (avoids static duplication across contexts and layers)
+half * ggml_cuda_fattn_get_f16_scratch(int device, size_t nbytes, cudaStream_t stream);
 
 struct ggml_cuda_flash_attn_ext_kv_overlap {
     bool    valid       = false;
@@ -132,51 +134,11 @@ static inline ggml_cuda_flash_attn_ext_kv_overlap ggml_cuda_flash_attn_ext_get_k
 static inline ggml_cuda_flash_attn_ext_f16_extra_data ggml_cuda_flash_attn_ext_get_f16_extra_data(
         const ggml_tensor * dst, const bool need_f16_K, const bool need_f16_V) {
     GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_UNUSED_VARS(need_f16_K, need_f16_V);
 
-    const ggml_tensor * K = dst->src[1];
-    const ggml_tensor * V = dst->src[2];
-
-    GGML_ASSERT(K != nullptr);
-    GGML_ASSERT(V != nullptr);
-
-    const bool V_is_K_view = V->view_src && (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));
-
+    // all F16 K/V scratch is allocated on demand from the per-device shared scratch buffer
     ggml_cuda_flash_attn_ext_f16_extra_data data = {};
     data.end = (uintptr_t) dst->data + ggml_nbytes(dst);
-
-    if (ggml_flash_attn_ext_has_k_eq_v_rope(dst)) {
-        // allocated on demand from the per-device shared scratch buffer
-        return data;
-    }
-
-    const auto kv_overlap = (need_f16_K && need_f16_V && K->type != GGML_TYPE_F16 && !V_is_K_view)
-            ? ggml_cuda_flash_attn_ext_get_kv_overlap(K, V)
-            : ggml_cuda_flash_attn_ext_kv_overlap{};
-
-    if (kv_overlap.valid) {
-        data.end = GGML_PAD(data.end, 128);
-        data.K   = data.end;
-        data.V   = data.end + kv_overlap.delta_elems * sizeof(half);
-        data.end += kv_overlap.union_ne0 * K->ne[1] * K->ne[2] * K->ne[3] * sizeof(half);
-        return data;
-    }
-
-    if (need_f16_K && K->type != GGML_TYPE_F16) {
-        data.end = GGML_PAD(data.end, 128);
-        data.K   = data.end;
-        data.end += ggml_nelements(K)*ggml_type_size(GGML_TYPE_F16);
-    }
-
-    if (need_f16_V && V->type != GGML_TYPE_F16) {
-        if (V_is_K_view) {
-            data.V = data.K;
-        } else {
-            data.end = GGML_PAD(data.end, 128);
-            data.V   = data.end;
-            data.end += ggml_nelements(V)*ggml_type_size(GGML_TYPE_F16);
-        }
-    }
-
     return data;
 }
 
@@ -1459,9 +1421,6 @@ void launch_fattn(
     const int cc  = ggml_cuda_info().devices[id].cc;
     const int nsm = ggml_cuda_info().devices[id].nsm;
 
-    const ggml_cuda_flash_attn_ext_f16_extra_data f16_extra =
-        ggml_cuda_flash_attn_ext_get_f16_extra_data(KQV, need_f16_K, need_f16_V);
-
     ggml_cuda_pool_alloc<int>    KV_max(pool);
     ggml_cuda_pool_alloc<float>  dst_tmp(pool);
     ggml_cuda_pool_alloc<float2> dst_tmp_meta(pool);
@@ -1495,7 +1454,7 @@ void launch_fattn(
 
         GGML_ASSERT(K->nb[0] == ts);
         const size_t scratch_bytes = (size_t) union_ne0 * K->ne[1] * K->ne[2] * K->ne[3] * sizeof(half);
-        half * KV_f16 = ggml_cuda_fattn_get_k_eq_v_scratch(id, scratch_bytes, main_stream);
+        half * KV_f16 = ggml_cuda_fattn_get_f16_scratch(id, scratch_bytes, main_stream);
 
         to_fp16_strided_cuda_t to_fp16_strided = ggml_get_to_fp16_strided_cuda(K->type);
         GGML_ASSERT(to_fp16_strided != nullptr);
@@ -1532,8 +1491,8 @@ void launch_fattn(
         const size_t ts = ggml_type_size(K->type);
         const size_t row_bytes = ggml_row_size(K->type, kv_overlap.union_ne0);
 
-        GGML_ASSERT(f16_extra.K != 0 && f16_extra.V != 0);
-        half * KV_f16 = (half *) f16_extra.K;
+        const size_t scratch_bytes = (size_t) kv_overlap.union_ne0 * K->ne[1] * K->ne[2] * K->ne[3] * sizeof(half);
+        half * KV_f16 = ggml_cuda_fattn_get_f16_scratch(id, scratch_bytes, main_stream);
 
         const bool is_union_contig =
                 K->nb[0] == ts &&
@@ -1567,12 +1526,17 @@ void launch_fattn(
         nb22   = nb12;
         nb23   = nb13;
     } else {
-        if (need_f16_K && K->type != GGML_TYPE_F16) {
+        const size_t bytes_K = (need_f16_K && K->type != GGML_TYPE_F16) ? (size_t) ggml_nelements(K) * sizeof(half) : 0;
+        const size_t bytes_V = (need_f16_V && V->type != GGML_TYPE_F16 && !V_is_K_view) ? (size_t) ggml_nelements(V) * sizeof(half) : 0;
+        const size_t off_V   = GGML_PAD(bytes_K, 128);
+        const size_t total   = off_V + bytes_V;
+        char * scratch_base  = total > 0 ? (char *) ggml_cuda_fattn_get_f16_scratch(id, total, main_stream) : nullptr;
+
+        if (bytes_K > 0) {
             const size_t bs = ggml_blck_size(K->type);
             const size_t ts = ggml_type_size(K->type);
 
-            GGML_ASSERT(f16_extra.K != 0);
-            half * K_f16 = (half *) f16_extra.K;
+            half * K_f16 = (half *) scratch_base;
             if (ggml_is_contiguously_allocated(K)) {
                 to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(K->type);
                 to_fp16(K_data, K_f16, ggml_nelements(K), main_stream);
@@ -1605,8 +1569,7 @@ void launch_fattn(
                 const size_t bs = ggml_blck_size(V->type);
                 const size_t ts = ggml_type_size(V->type);
 
-                GGML_ASSERT(f16_extra.V != 0);
-                half * V_f16 = (half *) f16_extra.V;
+                half * V_f16 = (half *) (scratch_base + off_V);
                 if (ggml_is_contiguously_allocated(V)) {
                     to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(V->type);
                     to_fp16(V_data, V_f16, ggml_nelements(V), main_stream);
@@ -1827,7 +1790,9 @@ void launch_fattn(
                            has_bias ? (const int32_t *) bias_indices->data : nullptr,
                            has_bias ? bias_table->ne[0] : 0,
                            has_bias ? bias_indices->ne[0] : 0,
-                           has_bias ? bias_table->ne[0]*bias_table->ne[1] : 0}
+                           has_bias ? bias_table->ne[0]*bias_table->ne[1] : 0,
+                           ggml_flash_attn_ext_has_causal_pos(KQV) ? (const int32_t *) KQV->src[6]->data : nullptr,
+                           ggml_flash_attn_ext_has_causal_pos(KQV) ? (const int32_t *) KQV->src[8]->data : nullptr}
     );
     CUDA_CHECK(cudaGetLastError());
 

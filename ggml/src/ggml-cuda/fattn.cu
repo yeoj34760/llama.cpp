@@ -218,7 +218,8 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
     // Edge cases like no mask, ALiBi, unpadded K/V, or misaligned addresses for large data transfers
     //     are put into the template specialization without GQA optimizations.
     // a mask with a head dimension is not shared by the Q heads of a K/V head
-    bool use_gqa_opt = mask && mask->ne[2] == 1 && max_bias == 0.0f && n_kv % FATTN_KQ_STRIDE == 0;
+    const bool has_causal_pos = ggml_flash_attn_ext_has_causal_pos(dst);
+    bool use_gqa_opt = ((mask && mask->ne[2] == 1) || has_causal_pos) && max_bias == 0.0f && n_kv % FATTN_KQ_STRIDE == 0;
     for (const ggml_tensor * t : {Q, K, V, mask}) {
         if (t == nullptr || ggml_is_quantized(t->type)) {
             continue;
@@ -608,7 +609,8 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     // The effective batch size for the kernel can be increased by gqa_ratio.
     // The kernel versions without this optimization are also used for ALiBi, if there is no mask, if the mask has a head dimension,
     //     or if the KV cache is not padded,
-    bool gqa_opt_applies = gqa_ratio >= 2 && mask && mask->ne[2] == 1 && max_bias == 0.0f && n_kv % FATTN_KQ_STRIDE == 0;
+    const bool has_causal_pos = ggml_flash_attn_ext_has_causal_pos(dst);
+    bool gqa_opt_applies = gqa_ratio >= 2 && ((mask && mask->ne[2] == 1) || has_causal_pos) && max_bias == 0.0f && n_kv % FATTN_KQ_STRIDE == 0;
     for (const ggml_tensor * t : {Q, K, V, mask}) {
         if (t == nullptr || ggml_is_quantized(t->type)) {
             continue;
@@ -863,12 +865,25 @@ bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
     return ggml_cuda_get_best_fattn_kernel(device, dst) != BEST_FATTN_KERNEL_NONE;
 }
 
-struct ggml_cuda_k_eq_v_scratch_buf {
+struct ggml_cuda_fattn_scratch_buf {
     void * ptr = nullptr;
     size_t cap = 0;
+#if defined(GGML_USE_VMM)
+    CUdeviceptr vmm_addr = 0;
+    size_t      vmm_max  = 0;
+#endif
     std::vector<void *> retired;
 
-    ~ggml_cuda_k_eq_v_scratch_buf() {
+    ~ggml_cuda_fattn_scratch_buf() {
+#if defined(GGML_USE_VMM)
+        if (vmm_addr != 0) {
+            if (cap > 0) {
+                cuMemUnmap(vmm_addr, cap);
+            }
+            cuMemAddressFree(vmm_addr, vmm_max);
+            return;
+        }
+#endif
         for (void * p : retired) {
             cudaFree(p);
         }
@@ -878,12 +893,53 @@ struct ggml_cuda_k_eq_v_scratch_buf {
     }
 };
 
-half * ggml_cuda_fattn_get_k_eq_v_scratch(int device, size_t nbytes, cudaStream_t stream) {
+half * ggml_cuda_fattn_get_f16_scratch(int device, size_t nbytes, cudaStream_t stream) {
     static std::mutex mtx;
-    static ggml_cuda_k_eq_v_scratch_buf bufs[GGML_CUDA_MAX_DEVICES];
+    static ggml_cuda_fattn_scratch_buf bufs[GGML_CUDA_MAX_DEVICES];
 
     std::lock_guard<std::mutex> lock(mtx);
     auto & b = bufs[device];
+
+#if defined(GGML_USE_VMM)
+    const auto & dev_info = ggml_cuda_info().devices[device];
+    if (dev_info.vmm) {
+        if (b.cap < nbytes) {
+            const size_t gran = dev_info.vmm_granularity;
+            if (b.vmm_addr == 0) {
+                size_t max_size = 4ULL * 1024 * 1024 * 1024;
+                CUresult err = cuMemAddressReserve(&b.vmm_addr, max_size, 0, 0, 0);
+                while (err == CUDA_ERROR_OUT_OF_MEMORY && (max_size >> 1) >= nbytes && (max_size >> 1) >= gran) {
+                    max_size >>= 1;
+                    err = cuMemAddressReserve(&b.vmm_addr, max_size, 0, 0, 0);
+                }
+                CU_CHECK(err);
+                b.vmm_max = max_size;
+            }
+            const size_t grow = ((nbytes - b.cap + gran - 1) / gran) * gran;
+            GGML_ASSERT(b.cap + grow <= b.vmm_max);
+
+            CUmemAllocationProp prop = {};
+            prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+            prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+            prop.location.id = device;
+            CUmemGenericAllocationHandle handle;
+            CU_CHECK(cuMemCreate(&handle, grow, &prop, 0));
+
+            CUdeviceptr start_ptr = (CUdeviceptr) ((char *) b.vmm_addr + b.cap);
+            CU_CHECK(cuMemMap(start_ptr, grow, 0, handle, 0));
+            CU_CHECK(cuMemRelease(handle));
+
+            CUmemAccessDesc access = {};
+            access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+            access.location.id = device;
+            access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+            CU_CHECK(cuMemSetAccess(start_ptr, grow, &access, 1));
+
+            b.cap += grow;
+        }
+        return (half *) b.vmm_addr;
+    }
+#endif
 
     cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
     cudaStreamIsCapturing(stream, &cap_status);

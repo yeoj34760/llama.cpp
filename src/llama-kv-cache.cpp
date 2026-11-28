@@ -1766,7 +1766,7 @@ void llama_kv_cache::set_input_k_pos(ggml_tensor * dst, uint32_t n_kv, const slo
     for (uint32_t s = 0; s < ns; ++s) {
         const auto & cells = v_cells[sinfo.s0 + s];
         for (uint32_t i = 0; i < n_kv; ++i) {
-            data[s*n_kv + i] = cells.is_empty(i) ? 0 : cells.pos_get(i);
+            data[s*n_kv + i] = cells.is_empty(i) ? -1 : cells.pos_get(i);
         }
     }
 }

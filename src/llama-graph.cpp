@@ -3169,7 +3169,8 @@ ggml_tensor * llm_graph_context::build_attn_mha(
          ggml_tensor * v_scale,
          ggml_tensor * k_eq_v_pos,
          ggml_tensor * k_eq_v_norm_r,
-             int32_t   n_rot_k_eq_v) const {
+             int32_t   n_rot_k_eq_v,
+         ggml_tensor * causal_q_pos) const {
     const bool v_trans = v->nb[1] > v->nb[2];
 
     // split the batch into streams if needed
@@ -3241,6 +3242,10 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         if (n_rot_k_eq_v > 0 && k_eq_v_pos && k_eq_v_norm_r) {
             const llama_rope_params rp = model.get_rope_params(cparams, il);
             ggml_flash_attn_ext_add_k_eq_v_rope(cur, k_eq_v_pos, k_eq_v_norm_r, n_rot_k_eq_v, rp.n_rot, rp.freq_base, rp.freq_scale);
+        }
+
+        if (causal_q_pos && k_eq_v_pos && kq_mask == nullptr && bias_table == nullptr) {
+            ggml_flash_attn_ext_add_causal_pos(cur, causal_q_pos, k_eq_v_pos);
         }
 
         if (bias_table) {
@@ -3870,7 +3875,7 @@ static ggml_tensor * build_attn_iswa_impl(
         ggml_tensor * w_k_norm = nullptr;
         if (hparams.has_kv(il) && gctx.model.layers[il].attn_k_norm) {
             w_k_norm = gctx.model.layers[il].attn_k_norm;
-        } else if (!hparams.has_kv(il) && hparams.kv_source(il) < (int32_t) gctx.model.layers.size() &&
+        } else if (!hparams.has_kv(il) && hparams.kv_source(il) < (uint32_t) gctx.model.layers.size() &&
                 gctx.model.layers[hparams.kv_source(il)].attn_k_norm) {
             w_k_norm = gctx.model.layers[hparams.kv_source(il)].attn_k_norm;
         } else if (cparams.ctx_other) {
@@ -3886,8 +3891,10 @@ static ggml_tensor * build_attn_iswa_impl(
         k_eq_v_norm_r = ggml_concat(ctx0, w_r0, w_r1, 0);
     }
 
+    ggml_tensor * causal_q_pos = (!is_swa && k_eq_v_no_kr && kq_mask == nullptr) ? inp->self_q_pos : nullptr;
+
     ggml_tensor * cur = gctx.build_attn_mha(q, k, v, kq_b, kq_mask, kv_rows, sinks, v_mla, 0, kq_scale, il, bias_table, bias_indices,
-            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il), k_eq_v_pos, k_eq_v_norm_r, n_rot_k_eq_v);
+            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il), k_eq_v_pos, k_eq_v_norm_r, n_rot_k_eq_v, causal_q_pos);
     gctx.cb(cur, "kqv_out", il);
 
     if (v_rot) {
@@ -4162,7 +4169,18 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
             inp->self_k_pos = mctx_cur->get_base()->build_input_k_pos(ctx0);
         }
 
-        inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur->get_base(), ubatch, cparams);
+        const bool causal_base = cparams.causal_attn || hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_SWA_ONLY;
+        const bool use_causal_pos =
+                mctx_cur->get_base()->get_k_eq_v_no_kr() &&
+                cparams.flash_attn &&
+                cparams.n_seq_max == 1 &&
+                causal_base &&
+                hparams.f_max_alibi_bias == 0.0f &&
+                hparams.n_pos_per_embd() == 1 &&
+                ubatch.decision_group == nullptr;
+        if (!use_causal_pos) {
+            inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur->get_base(), ubatch, cparams);
+        }
     }
 
     {

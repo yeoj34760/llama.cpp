@@ -5640,7 +5640,7 @@ bool ggml_validate_flash_attn_ext_indexed_bias(const struct ggml_tensor * a) {
     const struct ggml_tensor * table   = a->src[6];
     const struct ggml_tensor * indices = a->src[7];
     if (!ggml_flash_attn_ext_has_indexed_bias(a)) {
-        return !table && !indices;
+        return (!table || ggml_flash_attn_ext_has_causal_pos(a)) && !indices;
     }
 
     const struct ggml_tensor * q    = a->src[0];
@@ -5692,6 +5692,27 @@ void ggml_flash_attn_ext_add_k_eq_v_rope(
 
 bool ggml_flash_attn_ext_has_k_eq_v_rope(const struct ggml_tensor * a) {
     return a->op == GGML_OP_FLASH_ATTN_EXT && ggml_get_op_params_i32(a, 6) > 0;
+}
+
+void ggml_flash_attn_ext_add_causal_pos(
+        struct ggml_tensor * a,
+        struct ggml_tensor * q_pos,
+        struct ggml_tensor * k_pos) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(a->src[3] == NULL && a->src[6] == NULL && a->src[7] == NULL);
+    GGML_ASSERT(q_pos != NULL && q_pos->type == GGML_TYPE_I32);
+    GGML_ASSERT(k_pos != NULL && k_pos->type == GGML_TYPE_I32);
+    a->src[6] = q_pos;
+    if (a->src[8] == NULL) {
+        a->src[8] = k_pos;
+    } else {
+        GGML_ASSERT(a->src[8] == k_pos);
+    }
+    ggml_set_op_params_i32(a, 10, 1);
+}
+
+bool ggml_flash_attn_ext_has_causal_pos(const struct ggml_tensor * a) {
+    return a->op == GGML_OP_FLASH_ATTN_EXT && ggml_get_op_params_i32(a, 10) != 0;
 }
 
 // ggml_flash_attn_back

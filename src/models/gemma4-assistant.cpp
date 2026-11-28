@@ -126,6 +126,7 @@ llama_model_gemma4_assistant::graph::graph(const llm_graph_params & params) :
 
     auto *        inp_attn    = build_attn_inp_kv_iswa();
     ggml_tensor * inp_pos     = build_inp_pos();
+    inp_attn->self_q_pos      = inp_pos;
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
     ggml_tensor * inpL = cur;

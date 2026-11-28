@@ -2334,6 +2334,14 @@ extern "C" {
 
     GGML_API bool ggml_flash_attn_ext_has_k_eq_v_rope(const struct ggml_tensor * a);
 
+    // attach on-the-fly single-sequence causal mask from query/key positions
+    GGML_API void ggml_flash_attn_ext_add_causal_pos(
+            struct ggml_tensor * a,
+            struct ggml_tensor * q_pos,
+            struct ggml_tensor * k_pos);
+
+    GGML_API bool ggml_flash_attn_ext_has_causal_pos(const struct ggml_tensor * a);
+
     // TODO: needs to be adapted to ggml_flash_attn_ext
     GGML_API struct ggml_tensor * ggml_flash_attn_back(
             struct ggml_context * ctx,
