@@ -162,6 +162,21 @@ llama_kv_cache::llama_kv_cache(
 
     const bool is_mla = hparams.is_mla();
 
+    if (other) {
+        n_rot_k_eq_v = other->n_rot_k_eq_v;
+    } else if (
+            hparams.n_rot_k_eq_v > 0 &&
+            swa_type == LLAMA_SWA_TYPE_NONE &&
+            !v_trans &&
+            !is_mla &&
+            !is_indexer &&
+            hparams.n_rot_k_eq_v % ggml_blck_size(type_k) == 0 &&
+            (hparams.n_embd_head_k_full + hparams.n_rot_k_eq_v) % ggml_blck_size(type_k) == 0) {
+        n_rot_k_eq_v = hparams.n_rot_k_eq_v;
+        LLAMA_LOG_INFO("%s: using compact K=V cache (n_rot_k_eq_v = %u, head_row = %u, type = %s)\n",
+                __func__, n_rot_k_eq_v, hparams.n_embd_head_k_full + n_rot_k_eq_v, ggml_type_name(type_k));
+    }
+
     for (uint32_t il = 0; il < n_layer; il++) {
         if (!hparams.has_kv(il)) {
             LLAMA_LOG_DEBUG("%s: layer %3d: does not have KV cache\n", __func__, il);
@@ -180,7 +195,7 @@ llama_kv_cache::llama_kv_cache(
                 const auto & layer_share = other->layers[other->map_layer_ids[il_share]];
 
                 LLAMA_LOG_WARN("%s: layer %3d: sharing with layer %d. k = %p, v = %p\n", __func__, il, il_share,
-                        layer_share.k->data, layer_share.v->data);
+                        layer_share.k->data, layer_share.v ? layer_share.v->data : nullptr);
 
                 map_layer_ids[il] = layers.size();
 
@@ -206,7 +221,9 @@ llama_kv_cache::llama_kv_cache(
         }
 
         // [TAG_V_CACHE_VARIABLE]
-        const uint32_t n_embd_k_gqa =            hparams.n_embd_k_gqa(il);
+        const uint32_t n_embd_k_gqa = n_rot_k_eq_v > 0
+                ? (hparams.n_embd_head_k(il) + n_rot_k_eq_v) * hparams.n_head_kv(il)
+                : hparams.n_embd_k_gqa(il);
         const uint32_t n_embd_v_gqa = !v_trans ? hparams.n_embd_v_gqa(il) : hparams.n_embd_v_gqa_max();
 
         const char * dev_name = "CPU";
@@ -228,7 +245,7 @@ llama_kv_cache::llama_kv_cache(
         }
 
         const bool has_k = true;
-        const bool has_v = !is_mla;
+        const bool has_v = !is_mla && n_rot_k_eq_v == 0;
 
         ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
         ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
@@ -325,22 +342,32 @@ llama_kv_cache::llama_kv_cache(
             ggml_is_quantized(type_v) &&
             hparams.n_embd_head_v() % 64 == 0;
 
-        if (attn_rot_k) {
-            n_rot_k = 64;
-
-            // TODO: investigate if using the smallest rotation matrix is beneficial also for K (similar as for V)
-            // ref: https://github.com/ggml-org/llama.cpp/pull/21038#issuecomment-4141323088
-            while (n_embd_head_k_all % (2*n_rot_k) == 0) {
-                n_rot_k *= 2;
+        if (n_rot_k_eq_v > 0) {
+            if (attn_rot_k &&
+                    n_rot_k_eq_v % 64 == 0 &&
+                    (n_embd_head_k_all - (int32_t) n_rot_k_eq_v) % 64 == 0) {
+                // block-diagonal H_64 preserves the [k_R | v_U | v_R] segment boundaries
+                n_rot_k = 64;
             }
-        }
-        if (attn_rot_v) {
-            n_rot_v = 64;
-            // using smaller rotation matrices for V seems beneficial
-            // ref: https://github.com/ggml-org/llama.cpp/pull/21038#issuecomment-4146397570
-            //while (hparams.n_embd_head_v() % (2*n_rot_v) == 0) {
-            //    n_rot_v *= 2;
-            //}
+            n_rot_v = 0;
+        } else {
+            if (attn_rot_k) {
+                n_rot_k = 64;
+
+                // TODO: investigate if using the smallest rotation matrix is beneficial also for K (similar as for V)
+                // ref: https://github.com/ggml-org/llama.cpp/pull/21038#issuecomment-4141323088
+                while (n_embd_head_k_all % (2*n_rot_k) == 0) {
+                    n_rot_k *= 2;
+                }
+            }
+            if (attn_rot_v) {
+                n_rot_v = 64;
+                // using smaller rotation matrices for V seems beneficial
+                // ref: https://github.com/ggml-org/llama.cpp/pull/21038#issuecomment-4146397570
+                //while (hparams.n_embd_head_v() % (2*n_rot_v) == 0) {
+                //    n_rot_v *= 2;
+                //}
+            }
         }
     }
 
@@ -1223,6 +1250,9 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
 }
 
 bool llama_kv_cache::get_can_shift() const {
+    if (n_rot_k_eq_v > 0) {
+        return false;
+    }
     // Step35 uses per-layer RoPE dims; K-shift assumes a single global n_rot.
     if (model.arch == LLM_ARCH_STEP35) {
         return false;
@@ -1257,12 +1287,16 @@ bool llama_kv_cache::get_has_shift() const {
     return result;
 }
 
+uint32_t llama_kv_cache::get_n_rot_k_eq_v() const {
+    return n_rot_k_eq_v;
+}
+
 ggml_type llama_kv_cache::type_k() const {
     return layers[0].k->type;
 }
 
 ggml_type llama_kv_cache::type_v() const {
-    return layers[0].v->type;
+    return layers[0].v ? layers[0].v->type : layers[0].k->type;
 }
 
 std::vector<uint32_t> llama_kv_cache::get_layer_ids() const {
@@ -1408,16 +1442,18 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
 
     auto * k = layers[ikv].k;
 
-    const uint64_t kv_size      = get_size();
-    const uint64_t n_embd_k_gqa = k->ne[0];
+    const uint64_t kv_size         = get_size();
+    const uint64_t n_embd_head_k   = hparams.n_embd_head_k(il);
+    const uint64_t n_embd_head_row = n_rot_k_eq_v > 0 ? n_embd_head_k + n_rot_k_eq_v : n_embd_head_k;
+    const uint64_t n_embd_k_gqa    = k->ne[0];
 
-    assert(n_embd_k_gqa == hparams.n_embd_k_gqa(il));
+    assert(n_embd_k_gqa == n_embd_head_row * hparams.n_head_kv(il));
 
     const uint32_t ns = sinfo.s1 - sinfo.s0 + 1;
 
     return ggml_view_4d(ctx, k,
-            hparams.n_embd_head_k(il), hparams.n_head_kv(il), n_kv, ns,
-            ggml_row_size(k->type, hparams.n_embd_head_k(il)),
+            n_embd_head_k, hparams.n_head_kv(il), n_kv, ns,
+            ggml_row_size(k->type, n_embd_head_row),
             ggml_row_size(k->type, n_embd_k_gqa),
             ggml_row_size(k->type, n_embd_k_gqa*kv_size),
             ggml_row_size(k->type, n_embd_k_gqa*kv_size)*sinfo.s0);
@@ -1426,15 +1462,33 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
 ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
     const int32_t ikv = map_layer_ids.at(il);
 
+    const uint64_t kv_size = get_size();
+    const uint32_t ns      = sinfo.s1 - sinfo.s0 + 1;
+
+    if (n_rot_k_eq_v > 0) {
+        auto * k = layers[ikv].k;
+
+        const uint64_t n_embd_head_v   = hparams.n_embd_head_v(il);
+        const uint64_t n_embd_head_row = n_embd_head_v + n_rot_k_eq_v;
+        const uint64_t n_embd_k_gqa    = k->ne[0];
+
+        assert(!v_trans);
+        assert(n_embd_k_gqa == n_embd_head_row * hparams.n_head_kv(il));
+
+        return ggml_view_4d(ctx, k,
+                n_embd_head_v, hparams.n_head_kv(il), n_kv, ns,
+                ggml_row_size(k->type, n_embd_head_row),
+                ggml_row_size(k->type, n_embd_k_gqa),
+                ggml_row_size(k->type, n_embd_k_gqa*kv_size),
+                ggml_row_size(k->type, n_embd_k_gqa*kv_size)*sinfo.s0 + ggml_row_size(k->type, n_rot_k_eq_v));
+    }
+
     auto * v = layers[ikv].v;
 
-    const uint64_t kv_size      = get_size();
     const uint64_t n_embd_v_gqa = v->ne[0];
 
     // [TAG_V_CACHE_VARIABLE]
     assert(n_embd_v_gqa >= hparams.n_embd_v_gqa(il));
-
-    const uint32_t ns = sinfo.s1 - sinfo.s0 + 1;
 
     if (!v_trans) {
         // note: v->nb[1] <= v->nb[2]
@@ -1472,7 +1526,7 @@ ggml_tensor * llama_kv_cache::get_v_scale(int32_t il) const {
 
     const int32_t ikv = map_layer_ids.at(il);
 
-    return layers[ikv].v_scale;
+    return n_rot_k_eq_v > 0 ? layers[ikv].k_scale : layers[ikv].v_scale;
 }
 
 ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const {
@@ -1627,6 +1681,10 @@ void llama_kv_cache::set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ub
 }
 
 void llama_kv_cache::set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const {
+    if (n_rot_k_eq_v > 0) {
+        return;
+    }
+
     const uint32_t n_tokens = ubatch->n_tokens;
     GGML_ASSERT(n_tokens == (int64_t) sinfo.size()*sinfo.n_stream());
 
@@ -2542,11 +2600,9 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
     // Iterate and write all the keys first, each row is a cell
     // Get whole range at a time
     for (const auto & layer : layers) {
-        const uint32_t il = layer.il;
-
-        const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
-
         auto * k = layer.k_stream[cr.strm];
+
+        const uint32_t n_embd_k_gqa = k->ne[0];
 
         // Write key type
         const int32_t k_type_i = (int32_t) k->type;
@@ -2867,9 +2923,9 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
     for (const auto & layer : layers) {
         const uint32_t il = layer.il;
 
-        const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
-
         auto * k = layer.k_stream[strm];
+
+        const uint32_t n_embd_k_gqa = k->ne[0];
 
         // Read type of key
         int32_t k_type_i_ref;
@@ -3026,11 +3082,9 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
     const bool is_contiguous = sinfo.is_contiguous();
 
     for (const auto & layer : layers) {
-        const uint32_t il = layer.il;
-
-        const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
-
         auto * k = layer.k_stream[strm];
+
+        const uint32_t n_embd_k_gqa = k->ne[0];
 
         const size_t k_size_row = ggml_row_size(k->type, n_embd_k_gqa);
 
@@ -3170,6 +3224,10 @@ uint32_t llama_kv_cache_context::get_n_kv() const {
 
 uint32_t llama_kv_cache_context::get_n_kv_rows() const {
     return n_kv_rows;
+}
+
+uint32_t llama_kv_cache_context::get_n_rot_k_eq_v() const {
+    return kv->get_n_rot_k_eq_v();
 }
 
 ggml_type llama_kv_cache_context::type_k() const {

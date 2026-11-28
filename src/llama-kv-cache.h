@@ -163,6 +163,8 @@ public:
 
     bool get_has_shift() const;
 
+    uint32_t get_n_rot_k_eq_v() const;
+
     ggml_type type_k() const;
     ggml_type type_v() const;
 
@@ -307,6 +309,9 @@ private:
     uint32_t n_rot_k = 0;
     uint32_t n_rot_v = 0;
 
+    // compact K=V storage: rotated dims stored before shared V in a single row [k_R | v_U | v_R]
+    uint32_t n_rot_k_eq_v = 0;
+
     // if all layers participating in the cache have constant head size, the value is stored here
     // otherwise the value is -1
     int32_t n_embd_head_k_all = 0;
@@ -428,6 +433,7 @@ public:
 
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_rows() const;
+    uint32_t get_n_rot_k_eq_v() const;
 
     ggml_type type_k() const;
     ggml_type type_v() const;

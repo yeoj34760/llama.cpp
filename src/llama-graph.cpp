@@ -3832,6 +3832,8 @@ static ggml_tensor * build_attn_iswa_impl(
 
     if (v_rot) {
         cur = llama_mul_mat_hadamard(ctx0, cur, v_rot);
+    } else if (mctx_cur->get_n_rot_k_eq_v() > 0 && k_rot) {
+        cur = llama_mul_mat_hadamard(ctx0, cur, k_rot);
     }
 
     if (wo) {

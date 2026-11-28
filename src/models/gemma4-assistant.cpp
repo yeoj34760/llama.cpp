@@ -1,4 +1,5 @@
 #include "models.h"
+#include "llama-kv-cache-iswa.h"
 
 void llama_model_gemma4_assistant::load_arch_hparams(llama_model_loader & ml) {
     hparams.n_embd_inp_impl = hparams.n_embd_out();
@@ -145,8 +146,57 @@ llama_model_gemma4_assistant::graph::graph(const llm_graph_params & params) :
         Qcur = build_rope(Qcur, inp_pos, il);
         cb(Qcur, "Qcur_pos", il);
 
-        cur = build_attn(inp_attn, model.layers[il].wo, nullptr,
+        const uint32_t n_rot_k_eq_v = !hparams.is_swa(il)
+                ? inp_attn->mctx->get_base()->get_n_rot_k_eq_v()
+                : 0;
+
+        auto slice_dim0 = [&](ggml_tensor * t, int64_t offset, int64_t len) {
+            return ggml_view_3d(ctx0, t, len, t->ne[1], t->ne[2], t->nb[1], t->nb[2], offset * t->nb[0]);
+        };
+
+        if (n_rot_k_eq_v > 0) {
+            const int64_t n_rot_half   = n_rot_k_eq_v / 2;
+            const int64_t n_half       = n_embd_head / 2;
+            const int64_t n_unrot_half = n_half - n_rot_half;
+            const int32_t il_src       = llama_model_n_layer(model_other) - 1;
+            ggml_tensor * w_k_norm     = model_other->layers[il_src].attn_k_norm;
+
+            ggml_tensor * q_r0 = slice_dim0(Qcur, 0, n_rot_half);
+            ggml_tensor * q_u0 = slice_dim0(Qcur, n_rot_half, n_unrot_half);
+            ggml_tensor * q_r1 = slice_dim0(Qcur, n_half, n_rot_half);
+            ggml_tensor * q_u1 = slice_dim0(Qcur, n_half + n_rot_half, n_unrot_half);
+
+            ggml_tensor * q_R  = ggml_concat(ctx0, q_r0, q_r1, 0);
+            ggml_tensor * q_U  = ggml_concat(ctx0, q_u0, q_u1, 0);
+
+            ggml_tensor * w_u0 = ggml_view_1d(ctx0, w_k_norm, n_unrot_half, n_rot_half * w_k_norm->nb[0]);
+            ggml_tensor * w_u1 = ggml_view_1d(ctx0, w_k_norm, n_unrot_half, (n_half + n_rot_half) * w_k_norm->nb[0]);
+            ggml_tensor * w_U  = ggml_concat(ctx0, w_u0, w_u1, 0);
+
+            q_U  = ggml_mul(ctx0, q_U, w_U);
+            Qcur = ggml_concat(ctx0, q_R, q_U, 0);
+        }
+
+        cur = build_attn(inp_attn, n_rot_k_eq_v > 0 ? nullptr : model.layers[il].wo, nullptr,
                 Qcur, nullptr, nullptr, nullptr, nullptr, nullptr, hparams.f_attention_scale, il);
+
+        if (n_rot_k_eq_v > 0) {
+            const int64_t n_rot_half   = n_rot_k_eq_v / 2;
+            const int64_t n_half       = n_embd_head / 2;
+            const int64_t n_unrot_half = n_half - n_rot_half;
+
+            cur = ggml_reshape_3d(ctx0, cur, n_embd_head, n_head, n_tokens);
+            ggml_tensor * o_u0 = slice_dim0(cur, 0, n_unrot_half);
+            ggml_tensor * o_u1 = slice_dim0(cur, n_unrot_half, n_unrot_half);
+            ggml_tensor * o_r0 = slice_dim0(cur, 2 * n_unrot_half, n_rot_half);
+            ggml_tensor * o_r1 = slice_dim0(cur, 2 * n_unrot_half + n_rot_half, n_rot_half);
+
+            ggml_tensor * o_h0 = ggml_concat(ctx0, o_r0, o_u0, 0);
+            ggml_tensor * o_h1 = ggml_concat(ctx0, o_r1, o_u1, 0);
+            cur = ggml_concat(ctx0, o_h0, o_h1, 0);
+            cur = ggml_reshape_2d(ctx0, cur, n_embd_head * n_head, n_tokens);
+            cur = build_lora_mm(model.layers[il].wo, cur);
+        }
 
         if (il == n_layer_nextn - 1 && inp_out_ids) {
             cur  = ggml_get_rows(ctx0, cur,  inp_out_ids);
