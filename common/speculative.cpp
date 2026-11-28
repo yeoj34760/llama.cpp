@@ -3268,6 +3268,17 @@ common_speculative_init_result::common_speculative_init_result(
 
         pimpl->model.reset(model_dft);
 
+        // shared-KV assistant models (e.g. gemma4-assistant) never run prefill catch-up;
+        // they only decode at most 1 token per sequence per draft step, so reserving target n_ubatch
+        // wastes ~1 GiB of unused FA/mask compute scratch
+        char arch_buf[64] = {};
+        if (cparams.ctx_other != nullptr &&
+                llama_model_meta_val_str(model_dft, "general.architecture", arch_buf, sizeof(arch_buf)) > 0 &&
+                std::strcmp(arch_buf, "gemma4-assistant") == 0) {
+            cparams.n_batch  = std::max(2u, cparams.n_seq_max);
+            cparams.n_ubatch = std::max(2u, cparams.n_seq_max);
+        }
+
         llama_context * ctx_dft = llama_init_from_model(model_dft, cparams);
         if (ctx_dft == nullptr) {
             LOG_ERR("%s: failed to create MTP context\n", __func__);

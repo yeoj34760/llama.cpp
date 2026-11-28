@@ -81,6 +81,51 @@ struct ggml_cuda_flash_attn_ext_f16_extra_data {
     uintptr_t end;
 };
 
+struct ggml_cuda_flash_attn_ext_kv_overlap {
+    bool    valid       = false;
+    int64_t delta_elems = 0;
+    int64_t union_ne0   = 0;
+};
+
+// detect overlapping K/V views on the same buffer (e.g. Gemma 4 compact K=V [k_R | v_U | v_R])
+static inline ggml_cuda_flash_attn_ext_kv_overlap ggml_cuda_flash_attn_ext_get_kv_overlap(
+        const ggml_tensor * K, const ggml_tensor * V) {
+    ggml_cuda_flash_attn_ext_kv_overlap res;
+    if (!K || !V || K->type != V->type || !K->view_src || K->view_src != V->view_src) {
+        return res;
+    }
+    if (V->view_offs <= K->view_offs) {
+        return res;
+    }
+    if (K->ne[1] != V->ne[1] || K->ne[2] != V->ne[2] || K->ne[3] != V->ne[3]) {
+        return res;
+    }
+    if (K->nb[1] != V->nb[1] || K->nb[2] != V->nb[2] || K->nb[3] != V->nb[3]) {
+        return res;
+    }
+    const size_t bs = ggml_blck_size(K->type);
+    const size_t ts = ggml_type_size(K->type);
+    const size_t delta_bytes = V->view_offs - K->view_offs;
+    if (delta_bytes % ts != 0) {
+        return res;
+    }
+    const int64_t delta_elems = (int64_t) (delta_bytes / ts) * (int64_t) bs;
+    const int64_t union_ne0   = delta_elems + V->ne[0];
+    if (delta_elems >= K->ne[0] || union_ne0 <= K->ne[0]) {
+        return res;
+    }
+    if (ggml_row_size(K->type, union_ne0) > K->nb[2]) {
+        return res;
+    }
+    if ((delta_elems * sizeof(half)) % 16 != 0 || (union_ne0 * sizeof(half)) % 16 != 0) {
+        return res;
+    }
+    res.valid       = true;
+    res.delta_elems = delta_elems;
+    res.union_ne0   = union_ne0;
+    return res;
+}
+
 static inline ggml_cuda_flash_attn_ext_f16_extra_data ggml_cuda_flash_attn_ext_get_f16_extra_data(
         const ggml_tensor * dst, const bool need_f16_K, const bool need_f16_V) {
     GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT);
@@ -95,6 +140,18 @@ static inline ggml_cuda_flash_attn_ext_f16_extra_data ggml_cuda_flash_attn_ext_g
 
     ggml_cuda_flash_attn_ext_f16_extra_data data = {};
     data.end = (uintptr_t) dst->data + ggml_nbytes(dst);
+
+    const auto kv_overlap = (need_f16_K && need_f16_V && K->type != GGML_TYPE_F16 && !V_is_K_view)
+            ? ggml_cuda_flash_attn_ext_get_kv_overlap(K, V)
+            : ggml_cuda_flash_attn_ext_kv_overlap{};
+
+    if (kv_overlap.valid) {
+        data.end = GGML_PAD(data.end, 128);
+        data.K   = data.end;
+        data.V   = data.end + kv_overlap.delta_elems * sizeof(half);
+        data.end += kv_overlap.union_ne0 * K->ne[1] * K->ne[2] * K->ne[3] * sizeof(half);
+        return data;
+    }
 
     if (need_f16_K && K->type != GGML_TYPE_F16) {
         data.end = GGML_PAD(data.end, 128);
@@ -1366,67 +1423,112 @@ void launch_fattn(
     size_t nb22 = V->nb[2];
     size_t nb23 = V->nb[3];
 
-    if (need_f16_K && K->type != GGML_TYPE_F16) {
+    const auto kv_overlap = (need_f16_K && need_f16_V && K->type != GGML_TYPE_F16 && !V_is_K_view)
+            ? ggml_cuda_flash_attn_ext_get_kv_overlap(K, V)
+            : ggml_cuda_flash_attn_ext_kv_overlap{};
+
+    if (kv_overlap.valid) {
         const size_t bs = ggml_blck_size(K->type);
         const size_t ts = ggml_type_size(K->type);
+        const size_t row_bytes = ggml_row_size(K->type, kv_overlap.union_ne0);
 
-        GGML_ASSERT(f16_extra.K != 0);
-        half * K_f16 = (half *) f16_extra.K;
-        if (ggml_is_contiguously_allocated(K)) {
+        GGML_ASSERT(f16_extra.K != 0 && f16_extra.V != 0);
+        half * KV_f16 = (half *) f16_extra.K;
+
+        const bool is_union_contig =
+                K->nb[0] == ts &&
+                K->nb[2] == row_bytes &&
+                K->nb[1] == (size_t) K->ne[2] * row_bytes &&
+                (K->ne[3] == 1 || K->nb[3] == (size_t) K->ne[1] * K->nb[1]);
+
+        if (is_union_contig) {
             to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(K->type);
-            to_fp16(K_data, K_f16, ggml_nelements(K), main_stream);
+            to_fp16(K_data, KV_f16, kv_overlap.union_ne0 * K->ne[1] * K->ne[2] * K->ne[3], main_stream);
 
-            nb11 = nb11*bs*sizeof(half)/ts;
-            nb12 = nb12*bs*sizeof(half)/ts;
-            nb13 = nb13*bs*sizeof(half)/ts;
+            nb11 = nb11 * bs * sizeof(half) / ts;
+            nb12 = nb12 * bs * sizeof(half) / ts;
+            nb13 = nb13 * bs * sizeof(half) / ts;
         } else {
             GGML_ASSERT(K->nb[0] == ts);
             to_fp16_nc_cuda_t to_fp16 = ggml_get_to_fp16_nc_cuda(K->type);
             const int64_t s01 = nb11 / ts;
             const int64_t s02 = nb12 / ts;
             const int64_t s03 = nb13 / ts;
-            to_fp16(K_data, K_f16, K->ne[0], K->ne[1], K->ne[2], K->ne[3], s01, s02, s03, main_stream);
+            to_fp16(K_data, KV_f16, kv_overlap.union_ne0, K->ne[1], K->ne[2], K->ne[3], s01, s02, s03, main_stream);
 
-            nb11 = K->ne[0] * sizeof(half);
+            nb11 = kv_overlap.union_ne0 * sizeof(half);
             nb12 = K->ne[1] * nb11;
             nb13 = K->ne[2] * nb12;
         }
-        K_data = (char *) K_f16;
-    }
 
-    if (need_f16_V && V->type != GGML_TYPE_F16) {
-        if (V_is_K_view) {
-            V_data = K_data;
-            nb21   = nb11;
-            nb22   = nb12;
-            nb23   = nb13;
-        } else {
-            const size_t bs = ggml_blck_size(V->type);
-            const size_t ts = ggml_type_size(V->type);
+        K_data = (char *) KV_f16;
+        V_data = (char *) (KV_f16 + kv_overlap.delta_elems);
+        nb21   = nb11;
+        nb22   = nb12;
+        nb23   = nb13;
+    } else {
+        if (need_f16_K && K->type != GGML_TYPE_F16) {
+            const size_t bs = ggml_blck_size(K->type);
+            const size_t ts = ggml_type_size(K->type);
 
-            GGML_ASSERT(f16_extra.V != 0);
-            half * V_f16 = (half *) f16_extra.V;
-            if (ggml_is_contiguously_allocated(V)) {
-                to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(V->type);
-                to_fp16(V_data, V_f16, ggml_nelements(V), main_stream);
-                V_data = (char *) V_f16;
+            GGML_ASSERT(f16_extra.K != 0);
+            half * K_f16 = (half *) f16_extra.K;
+            if (ggml_is_contiguously_allocated(K)) {
+                to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(K->type);
+                to_fp16(K_data, K_f16, ggml_nelements(K), main_stream);
 
-                nb21 = nb21*bs*sizeof(half)/ts;
-                nb22 = nb22*bs*sizeof(half)/ts;
-                nb23 = nb23*bs*sizeof(half)/ts;
+                nb11 = nb11*bs*sizeof(half)/ts;
+                nb12 = nb12*bs*sizeof(half)/ts;
+                nb13 = nb13*bs*sizeof(half)/ts;
             } else {
-                GGML_ASSERT(V->nb[0] == ts);
-                to_fp16_nc_cuda_t to_fp16 = ggml_get_to_fp16_nc_cuda(V->type);
-                const int64_t s01 = nb21 / ts;
-                const int64_t s02 = nb22 / ts;
-                const int64_t s03 = nb23 / ts;
-                to_fp16(V_data, V_f16, V->ne[0], V->ne[1], V->ne[2], V->ne[3], s01, s02, s03, main_stream);
+                GGML_ASSERT(K->nb[0] == ts);
+                to_fp16_nc_cuda_t to_fp16 = ggml_get_to_fp16_nc_cuda(K->type);
+                const int64_t s01 = nb11 / ts;
+                const int64_t s02 = nb12 / ts;
+                const int64_t s03 = nb13 / ts;
+                to_fp16(K_data, K_f16, K->ne[0], K->ne[1], K->ne[2], K->ne[3], s01, s02, s03, main_stream);
 
-                nb21 = V->ne[0] * sizeof(half);
-                nb22 = V->ne[1] * nb21;
-                nb23 = V->ne[2] * nb22;
+                nb11 = K->ne[0] * sizeof(half);
+                nb12 = K->ne[1] * nb11;
+                nb13 = K->ne[2] * nb12;
             }
-            V_data = (char *) V_f16;
+            K_data = (char *) K_f16;
+        }
+
+        if (need_f16_V && V->type != GGML_TYPE_F16) {
+            if (V_is_K_view) {
+                V_data = K_data;
+                nb21   = nb11;
+                nb22   = nb12;
+                nb23   = nb13;
+            } else {
+                const size_t bs = ggml_blck_size(V->type);
+                const size_t ts = ggml_type_size(V->type);
+
+                GGML_ASSERT(f16_extra.V != 0);
+                half * V_f16 = (half *) f16_extra.V;
+                if (ggml_is_contiguously_allocated(V)) {
+                    to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(V->type);
+                    to_fp16(V_data, V_f16, ggml_nelements(V), main_stream);
+                    V_data = (char *) V_f16;
+
+                    nb21 = nb21*bs*sizeof(half)/ts;
+                    nb22 = nb22*bs*sizeof(half)/ts;
+                    nb23 = nb23*bs*sizeof(half)/ts;
+                } else {
+                    GGML_ASSERT(V->nb[0] == ts);
+                    to_fp16_nc_cuda_t to_fp16 = ggml_get_to_fp16_nc_cuda(V->type);
+                    const int64_t s01 = nb21 / ts;
+                    const int64_t s02 = nb22 / ts;
+                    const int64_t s03 = nb23 / ts;
+                    to_fp16(V_data, V_f16, V->ne[0], V->ne[1], V->ne[2], V->ne[3], s01, s02, s03, main_stream);
+
+                    nb21 = V->ne[0] * sizeof(half);
+                    nb22 = V->ne[1] * nb21;
+                    nb23 = V->ne[2] * nb22;
+                }
+                V_data = (char *) V_f16;
+            }
         }
     }
 
