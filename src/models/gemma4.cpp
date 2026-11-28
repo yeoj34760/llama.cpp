@@ -78,6 +78,14 @@ void llama_model_gemma4::load_arch_hparams(llama_model_loader & ml) {
             }
             if (prefix_only) {
                 hparams.n_rot_k_eq_v = 2 * n_rot_pairs;
+                bool unit_freqs = true;
+                for (uint32_t j = 0; j < n_rot_pairs; ++j) {
+                    if (fabsf(freqs[j] - 1.0f) > 1e-5f) {
+                        unit_freqs = false;
+                        break;
+                    }
+                }
+                hparams.k_eq_v_rope_unit_freqs = unit_freqs;
             }
         }
     }
@@ -402,38 +410,57 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
             cb(Kcur, "Kcur", il);
             cb(Vcur, "Vcur", il);
 
+            const bool k_eq_v_no_kr = n_rot_k_eq_v > 0 && inp_attn->mctx->get_base()->get_k_eq_v_no_kr();
+
             Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
             Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
 
-            Kcur = build_norm(Kcur, model.layers[il].attn_k_norm, nullptr, LLM_NORM_RMS, il);
             Vcur = ggml_rms_norm(ctx0, Vcur, hparams.f_norm_rms_eps);
-
-            cb(Kcur, "Kcur_normed", il);
             cb(Vcur, "Vcur_normed", il);
 
-            Kcur = build_rope(Kcur, inp_pos, il);
-
-            cb(Kcur, "Kcur_pos", il);
-
-            if (n_rot_k_eq_v > 0) {
+            if (k_eq_v_no_kr) {
                 const int64_t n_rot_half   = n_rot_k_eq_v / 2;
                 const int64_t n_half       = n_embd_head / 2;
                 const int64_t n_unrot_half = n_half - n_rot_half;
 
-                // pack compact row [k_R | v_U | v_R] into Kcur
-                ggml_tensor * k_r0 = slice_dim0(Kcur, 0, n_rot_half);
-                ggml_tensor * k_r1 = slice_dim0(Kcur, n_half, n_rot_half);
+                // store only [v_U | v_R]; k_R is computed on-the-fly in FA
                 ggml_tensor * v_r0 = slice_dim0(Vcur, 0, n_rot_half);
                 ggml_tensor * v_u0 = slice_dim0(Vcur, n_rot_half, n_unrot_half);
                 ggml_tensor * v_r1 = slice_dim0(Vcur, n_half, n_rot_half);
                 ggml_tensor * v_u1 = slice_dim0(Vcur, n_half + n_rot_half, n_unrot_half);
 
-                ggml_tensor * k_R  = ggml_concat(ctx0, k_r0, k_r1, 0);
                 ggml_tensor * v_U  = ggml_concat(ctx0, v_u0, v_u1, 0);
                 ggml_tensor * v_R  = ggml_concat(ctx0, v_r0, v_r1, 0);
 
-                Kcur = ggml_concat(ctx0, ggml_concat(ctx0, k_R, v_U, 0), v_R, 0);
+                Kcur = ggml_concat(ctx0, v_U, v_R, 0);
                 Vcur = nullptr;
+            } else {
+                Kcur = build_norm(Kcur, model.layers[il].attn_k_norm, nullptr, LLM_NORM_RMS, il);
+                cb(Kcur, "Kcur_normed", il);
+
+                Kcur = build_rope(Kcur, inp_pos, il);
+                cb(Kcur, "Kcur_pos", il);
+
+                if (n_rot_k_eq_v > 0) {
+                    const int64_t n_rot_half   = n_rot_k_eq_v / 2;
+                    const int64_t n_half       = n_embd_head / 2;
+                    const int64_t n_unrot_half = n_half - n_rot_half;
+
+                    // pack compact row [k_R | v_U | v_R] into Kcur
+                    ggml_tensor * k_r0 = slice_dim0(Kcur, 0, n_rot_half);
+                    ggml_tensor * k_r1 = slice_dim0(Kcur, n_half, n_rot_half);
+                    ggml_tensor * v_r0 = slice_dim0(Vcur, 0, n_rot_half);
+                    ggml_tensor * v_u0 = slice_dim0(Vcur, n_rot_half, n_unrot_half);
+                    ggml_tensor * v_r1 = slice_dim0(Vcur, n_half, n_rot_half);
+                    ggml_tensor * v_u1 = slice_dim0(Vcur, n_half + n_rot_half, n_unrot_half);
+
+                    ggml_tensor * k_R  = ggml_concat(ctx0, k_r0, k_r1, 0);
+                    ggml_tensor * v_U  = ggml_concat(ctx0, v_u0, v_u1, 0);
+                    ggml_tensor * v_R  = ggml_concat(ctx0, v_r0, v_r1, 0);
+
+                    Kcur = ggml_concat(ctx0, ggml_concat(ctx0, k_R, v_U, 0), v_R, 0);
+                    Vcur = nullptr;
+                }
             }
 
             cur = build_attn(inp_attn, n_rot_k_eq_v > 0 ? nullptr : model.layers[il].wo,

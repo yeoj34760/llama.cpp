@@ -5669,6 +5669,31 @@ void ggml_flash_attn_ext_add_indexed_bias(
     GGML_ASSERT(ggml_validate_flash_attn_ext_indexed_bias(a));
 }
 
+void ggml_flash_attn_ext_add_k_eq_v_rope(
+        struct ggml_tensor * a,
+        struct ggml_tensor * kv_pos,
+        struct ggml_tensor * k_norm_r,
+        int32_t              n_rot,
+        int32_t              n_dims,
+        float                freq_base,
+        float                freq_scale) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(kv_pos != NULL && kv_pos->type == GGML_TYPE_I32);
+    GGML_ASSERT(k_norm_r != NULL && k_norm_r->type == GGML_TYPE_F32);
+    GGML_ASSERT(n_rot > 0 && n_rot % 2 == 0 && k_norm_r->ne[0] == n_rot);
+    GGML_ASSERT(n_dims >= n_rot);
+    a->src[8] = kv_pos;
+    a->src[9] = k_norm_r;
+    ggml_set_op_params_i32(a, 6, n_rot);
+    ggml_set_op_params_i32(a, 7, n_dims);
+    ggml_set_op_params_f32(a, 8, freq_base);
+    ggml_set_op_params_f32(a, 9, freq_scale);
+}
+
+bool ggml_flash_attn_ext_has_k_eq_v_rope(const struct ggml_tensor * a) {
+    return a->op == GGML_OP_FLASH_ATTN_EXT && ggml_get_op_params_i32(a, 6) > 0;
+}
+
 // ggml_flash_attn_back
 
 struct ggml_tensor * ggml_flash_attn_back(

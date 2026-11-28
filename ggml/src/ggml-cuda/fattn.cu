@@ -673,6 +673,10 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         return BEST_FATTN_KERNEL_NONE;
     }
 
+    if (ggml_flash_attn_ext_has_k_eq_v_rope(dst)) {
+        return GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) ? BEST_FATTN_KERNEL_MMA_F16 : BEST_FATTN_KERNEL_NONE;
+    }
+
     // the tile and vec kernels implement the indexed bias, the mma kernel does not
     if (ggml_flash_attn_ext_has_indexed_bias(dst)) {
         float logit_softcap;

@@ -164,6 +164,7 @@ public:
     bool get_has_shift() const;
 
     uint32_t get_n_rot_k_eq_v() const;
+    bool     get_k_eq_v_no_kr() const;
 
     ggml_type type_k() const;
     ggml_type type_v() const;
@@ -240,12 +241,14 @@ public:
 
     ggml_tensor * build_input_k_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const;
     ggml_tensor * build_input_v_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const;
+    ggml_tensor * build_input_k_pos (ggml_context * ctx, uint32_t n_kv, const slot_info & sinfo) const;
 
     std::vector<ggml_tensor *> get_k_rot() const;
     std::vector<ggml_tensor *> get_v_rot() const;
 
     void set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const;
     void set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const;
+    void set_input_k_pos (ggml_tensor * dst, uint32_t n_kv, const slot_info & sinfo) const;
 
     void set_input_k_shift(ggml_tensor * dst) const;
 
@@ -309,8 +312,9 @@ private:
     uint32_t n_rot_k = 0;
     uint32_t n_rot_v = 0;
 
-    // compact K=V storage: rotated dims stored before shared V in a single row [k_R | v_U | v_R]
+    // compact K=V storage: rotated dims stored before shared V in [k_R | v_U | v_R], or [v_U | v_R] when k_eq_v_no_kr
     uint32_t n_rot_k_eq_v = 0;
+    bool     k_eq_v_no_kr = false;
 
     // if all layers participating in the cache have constant head size, the value is stored here
     // otherwise the value is -1
@@ -434,6 +438,7 @@ public:
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_rows() const;
     uint32_t get_n_rot_k_eq_v() const;
+    bool     get_k_eq_v_no_kr() const;
 
     ggml_type type_k() const;
     ggml_type type_v() const;
@@ -459,12 +464,14 @@ public:
     //   helps understand the implementation logic of cpy_k and cpy_v
     ggml_tensor * build_input_k_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const;
     ggml_tensor * build_input_v_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const;
+    ggml_tensor * build_input_k_pos (ggml_context * ctx) const;
 
     std::vector<ggml_tensor *> get_k_rot() const;
     std::vector<ggml_tensor *> get_v_rot() const;
 
     void set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const;
     void set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const;
+    void set_input_k_pos (ggml_tensor * dst) const;
 
     void set_input_k_shift   (ggml_tensor * dst) const;
     void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const;

@@ -141,6 +141,16 @@ static inline ggml_cuda_flash_attn_ext_f16_extra_data ggml_cuda_flash_attn_ext_g
     ggml_cuda_flash_attn_ext_f16_extra_data data = {};
     data.end = (uintptr_t) dst->data + ggml_nbytes(dst);
 
+    if (ggml_flash_attn_ext_has_k_eq_v_rope(dst)) {
+        const int64_t n_rot     = ggml_get_op_params_i32(dst, 6);
+        const int64_t union_ne0 = K->ne[0] + n_rot;
+        data.end = GGML_PAD(data.end, 128);
+        data.K   = data.end;
+        data.V   = data.end + n_rot * sizeof(half);
+        data.end += union_ne0 * K->ne[1] * K->ne[2] * K->ne[3] * sizeof(half);
+        return data;
+    }
+
     const auto kv_overlap = (need_f16_K && need_f16_V && K->type != GGML_TYPE_F16 && !V_is_K_view)
             ? ggml_cuda_flash_attn_ext_get_kv_overlap(K, V)
             : ggml_cuda_flash_attn_ext_kv_overlap{};
@@ -1362,6 +1372,51 @@ static __global__ void flash_attn_combine_results(
     dst[tid] = fattn_normalize(VKQ_numerator, VKQ_denominator);
 }
 
+// compute k_R = RoPE(pos, w_R * v_R) in-place into [0..n_rot) of each [k_R | v_U | v_R] F16 row
+static __global__ void flash_attn_ext_k_eq_v_rope_f16(
+        half * __restrict__ KV_f16,
+        const int32_t * __restrict__ kv_pos,
+        const float * __restrict__ k_norm_r,
+        const int64_t n_head_dim,
+        const int64_t n_kv,
+        const int64_t n_head_kv,
+        const int64_t ns,
+        const int64_t kv_pos_s1,
+        const int32_t n_rot,
+        const int32_t n_dims,
+        const float freq_base,
+        const float freq_scale) {
+    const int32_t n_rot_half = n_rot / 2;
+    const int64_t union_ne0  = n_head_dim + n_rot;
+    const int32_t pair_i     = blockIdx.x * blockDim.x + threadIdx.x;
+    if (pair_i >= n_rot_half) {
+        return;
+    }
+
+    const float inv_freq = powf(freq_base, -2.0f * (float) pair_i / (float) n_dims) * freq_scale;
+    const float w0 = k_norm_r[pair_i];
+    const float w1 = k_norm_r[n_rot_half + pair_i];
+
+    for (int64_t tok = blockIdx.y; tok < n_kv; tok += gridDim.y) {
+        for (int64_t hs = blockIdx.z; hs < n_head_kv * ns; hs += gridDim.z) {
+            const int64_t s = hs / n_head_kv;
+            const int32_t pos = kv_pos[s * kv_pos_s1 + tok];
+
+            float sin_t, cos_t;
+            sincosf((float) pos * inv_freq, &sin_t, &cos_t);
+
+            const int64_t row_base = (hs * n_kv + tok) * union_ne0;
+            const int64_t v_r_base = row_base + n_head_dim;
+
+            const float v0 = __half2float(KV_f16[v_r_base + pair_i]) * w0;
+            const float v1 = __half2float(KV_f16[v_r_base + n_rot_half + pair_i]) * w1;
+
+            KV_f16[row_base + pair_i]              = __float2half(v0 * cos_t - v1 * sin_t);
+            KV_f16[row_base + n_rot_half + pair_i] = __float2half(v0 * sin_t + v1 * cos_t);
+        }
+    }
+}
+
 template <int DV, int ncols1, int ncols2, typename T_K_stride, typename T_V_stride>
 void launch_fattn(
     ggml_backend_cuda_context & ctx, ggml_tensor * dst, fattn_kernel_t fattn_kernel,
@@ -1423,11 +1478,58 @@ void launch_fattn(
     size_t nb22 = V->nb[2];
     size_t nb23 = V->nb[3];
 
-    const auto kv_overlap = (need_f16_K && need_f16_V && K->type != GGML_TYPE_F16 && !V_is_K_view)
+    const bool has_k_eq_v_rope = ggml_flash_attn_ext_has_k_eq_v_rope(KQV);
+
+    const auto kv_overlap = (!has_k_eq_v_rope && need_f16_K && need_f16_V && K->type != GGML_TYPE_F16 && !V_is_K_view)
             ? ggml_cuda_flash_attn_ext_get_kv_overlap(K, V)
             : ggml_cuda_flash_attn_ext_kv_overlap{};
 
-    if (kv_overlap.valid) {
+    if (has_k_eq_v_rope) {
+        const int32_t n_rot      = ggml_get_op_params_i32(KQV, 6);
+        const int32_t n_dims     = ggml_get_op_params_i32(KQV, 7);
+        const float   freq_base  = ggml_get_op_params_f32(KQV, 8);
+        const float   freq_scale = ggml_get_op_params_f32(KQV, 9);
+        const ggml_tensor * kv_pos   = KQV->src[8];
+        const ggml_tensor * k_norm_r = KQV->src[9];
+
+        const int64_t union_ne0 = K->ne[0] + n_rot;
+        const size_t  ts        = ggml_type_size(K->type);
+
+        GGML_ASSERT(f16_extra.K != 0 && f16_extra.V != 0);
+        GGML_ASSERT(K->nb[0] == ts);
+        half * KV_f16 = (half *) f16_extra.K;
+
+        to_fp16_strided_cuda_t to_fp16_strided = ggml_get_to_fp16_strided_cuda(K->type);
+        GGML_ASSERT(to_fp16_strided != nullptr);
+        const int64_t s01 = nb11 / ts;
+        const int64_t s02 = nb12 / ts;
+        const int64_t s03 = nb13 / ts;
+        to_fp16_strided(K_data, KV_f16 + n_rot, K->ne[0], K->ne[1], K->ne[2], K->ne[3], s01, s02, s03, union_ne0, main_stream);
+
+        const int32_t n_rot_half = n_rot / 2;
+        const int32_t threads_x  = n_rot_half < 128 ? n_rot_half : 128;
+        const dim3 rope_blocks(
+            (n_rot_half + threads_x - 1) / threads_x,
+            (int) std::min<int64_t>(K->ne[1], 65535),
+            (int) std::min<int64_t>(K->ne[2] * K->ne[3], 65535));
+        const int64_t kv_pos_s1 = kv_pos->nb[1] / sizeof(int32_t);
+        flash_attn_ext_k_eq_v_rope_f16<<<rope_blocks, threads_x, 0, main_stream>>>(
+            KV_f16,
+            (const int32_t *) kv_pos->data,
+            (const float *) k_norm_r->data,
+            K->ne[0], K->ne[1], K->ne[2], K->ne[3],
+            kv_pos_s1, n_rot, n_dims, freq_base, freq_scale);
+        CUDA_CHECK(cudaGetLastError());
+
+        nb11   = union_ne0 * sizeof(half);
+        nb12   = K->ne[1] * nb11;
+        nb13   = K->ne[2] * nb12;
+        K_data = (char *) KV_f16;
+        V_data = (char *) (KV_f16 + n_rot);
+        nb21   = nb11;
+        nb22   = nb12;
+        nb23   = nb13;
+    } else if (kv_overlap.valid) {
         const size_t bs = ggml_blck_size(K->type);
         const size_t ts = ggml_type_size(K->type);
         const size_t row_bytes = ggml_row_size(K->type, kv_overlap.union_ne0);

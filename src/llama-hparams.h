@@ -435,6 +435,7 @@ struct llama_hparams {
 
     // gemma4 compact K=V cache: rotated head dims in global layers with k_eq_v (0 if unused)
     uint32_t n_rot_k_eq_v = 0;
+    bool     k_eq_v_rope_unit_freqs = false;
 
     // needed by encoder-decoder models (e.g. T5, FLAN-T5)
     // ref: https://github.com/ggml-org/llama.cpp/pull/8141

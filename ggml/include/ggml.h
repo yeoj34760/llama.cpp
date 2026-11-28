@@ -2322,6 +2322,18 @@ extern "C" {
             struct ggml_tensor * table,
             struct ggml_tensor * indices);
 
+    // attach on-the-fly RoPE params for single-stored K=V cache [v_U | v_R] -> [k_R | v_U | v_R]
+    GGML_API void ggml_flash_attn_ext_add_k_eq_v_rope(
+            struct ggml_tensor * a,
+            struct ggml_tensor * kv_pos,
+            struct ggml_tensor * k_norm_r,
+            int32_t              n_rot,
+            int32_t              n_dims,
+            float                freq_base,
+            float                freq_scale);
+
+    GGML_API bool ggml_flash_attn_ext_has_k_eq_v_rope(const struct ggml_tensor * a);
+
     // TODO: needs to be adapted to ggml_flash_attn_ext
     GGML_API struct ggml_tensor * ggml_flash_attn_back(
             struct ggml_context * ctx,

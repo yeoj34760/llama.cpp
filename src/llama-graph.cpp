@@ -853,6 +853,10 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
     // the kq mask guards on its own buffer: shared cells leave idxs unbacked while the mask stays live
     mctx->get_base()->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
 
+    if (self_k_pos && self_k_pos->buffer) {
+        mctx->get_base()->set_input_k_pos(self_k_pos);
+    }
+
     // swa tensors may not be allocated if there are no SWA attention layers
     if (self_k_idxs_swa && self_k_idxs_swa->buffer) {
         mctx->get_swa()->set_input_k_idxs(self_k_idxs_swa, ubatch);
@@ -879,6 +883,10 @@ bool llm_graph_input_attn_kv_iswa::can_reuse(const llm_graph_params & params) {
 
     if (self_attn_mask.raw && self_attn_mask.raw->buffer) {
         res &= can_reuse_attn_mask(self_attn_mask, mctx->get_base(), params.ubatch, params.cparams);
+    }
+
+    if (self_k_pos && self_k_pos->buffer) {
+        res &= self_k_pos->ne[0] == (int64_t) mctx->get_base()->get_n_kv();
     }
 
     // swa tensors may not be allocated if there are no SWA attention layers
@@ -3158,7 +3166,10 @@ ggml_tensor * llm_graph_context::build_attn_mha(
          ggml_tensor * bias_table,
          ggml_tensor * bias_indices,
          ggml_tensor * k_scale,
-         ggml_tensor * v_scale) const {
+         ggml_tensor * v_scale,
+         ggml_tensor * k_eq_v_pos,
+         ggml_tensor * k_eq_v_norm_r,
+             int32_t   n_rot_k_eq_v) const {
     const bool v_trans = v->nb[1] > v->nb[2];
 
     // split the batch into streams if needed
@@ -3226,6 +3237,11 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
         ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
         ggml_prec_set_acc(cur, GGML_PREC_F32);
+
+        if (n_rot_k_eq_v > 0 && k_eq_v_pos && k_eq_v_norm_r) {
+            const llama_rope_params rp = model.get_rope_params(cparams, il);
+            ggml_flash_attn_ext_add_k_eq_v_rope(cur, k_eq_v_pos, k_eq_v_norm_r, n_rot_k_eq_v, rp.n_rot, rp.freq_base, rp.freq_scale);
+        }
 
         if (bias_table) {
             ggml_flash_attn_ext_add_indexed_bias(cur, bias_table, bias_indices);
@@ -3769,13 +3785,34 @@ static ggml_tensor * build_attn_iswa_impl(
 
     const bool is_swa = hparams.is_swa(il);
 
+    const auto * mctx_iswa = inp->mctx;
+    const auto * mctx_cur = is_swa ? mctx_iswa->get_swa() : mctx_iswa->get_base();
+    const bool k_eq_v_no_kr = !is_swa && mctx_cur->get_k_eq_v_no_kr();
+
     auto * k_rot = is_swa ? inp->self_k_rot_swa[il] : inp->self_k_rot[il];
     auto * v_rot = is_swa ? inp->self_v_rot_swa[il] : inp->self_v_rot[il];
 
     if (k_rot) {
-        q_cur = llama_mul_mat_hadamard(ctx0, q_cur, k_rot);
-        if (k_cur) {
-            k_cur = llama_mul_mat_hadamard(ctx0, k_cur, k_rot);
+        if (k_eq_v_no_kr) {
+            // rotate only the unrotated U segment; keep R segment unrotated for on-the-fly RoPE
+            const int64_t n_rot = (int64_t) mctx_cur->get_n_rot_k_eq_v();
+            const int64_t n_unrot_q = q_cur->ne[0] - n_rot;
+            ggml_tensor * q_r = ggml_view_3d(ctx0, q_cur, n_rot,     q_cur->ne[1], q_cur->ne[2], q_cur->nb[1], q_cur->nb[2], 0);
+            ggml_tensor * q_u = ggml_view_3d(ctx0, q_cur, n_unrot_q, q_cur->ne[1], q_cur->ne[2], q_cur->nb[1], q_cur->nb[2], n_rot * q_cur->nb[0]);
+            q_u = llama_mul_mat_hadamard(ctx0, q_u, k_rot);
+            q_cur = ggml_concat(ctx0, q_r, q_u, 0);
+            if (k_cur) {
+                const int64_t n_unrot_k = k_cur->ne[0] - n_rot;
+                ggml_tensor * v_u = ggml_view_3d(ctx0, k_cur, n_unrot_k, k_cur->ne[1], k_cur->ne[2], k_cur->nb[1], k_cur->nb[2], 0);
+                ggml_tensor * v_r = ggml_view_3d(ctx0, k_cur, n_rot,     k_cur->ne[1], k_cur->ne[2], k_cur->nb[1], k_cur->nb[2], n_unrot_k * k_cur->nb[0]);
+                v_u = llama_mul_mat_hadamard(ctx0, v_u, k_rot);
+                k_cur = ggml_concat(ctx0, v_u, v_r, 0);
+            }
+        } else {
+            q_cur = llama_mul_mat_hadamard(ctx0, q_cur, k_rot);
+            if (k_cur) {
+                k_cur = llama_mul_mat_hadamard(ctx0, k_cur, k_rot);
+            }
         }
     }
     if (v_rot) {
@@ -3783,9 +3820,6 @@ static ggml_tensor * build_attn_iswa_impl(
             v_cur = llama_mul_mat_hadamard(ctx0, v_cur, v_rot);
         }
     }
-
-    const auto * mctx_iswa = inp->mctx;
-    const auto * mctx_cur = is_swa ? mctx_iswa->get_swa() : mctx_iswa->get_base();
 
     build_attn_scale_kv_inputs(ctx0, mctx_cur, k_cur, v_cur, il);
 
@@ -3826,14 +3860,53 @@ static ggml_tensor * build_attn_iswa_impl(
     ggml_tensor * k = use_kv_cur ? k_cur : mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = use_kv_cur ? v_cur : mctx_cur->get_v(ctx0, il);
 
+    ggml_tensor * k_eq_v_pos    = nullptr;
+    ggml_tensor * k_eq_v_norm_r = nullptr;
+    int32_t       n_rot_k_eq_v  = 0;
+    if (k_eq_v_no_kr && !use_kv_cur) {
+        n_rot_k_eq_v = (int32_t) mctx_cur->get_n_rot_k_eq_v();
+        k_eq_v_pos   = inp->self_k_pos;
+
+        ggml_tensor * w_k_norm = nullptr;
+        if (hparams.has_kv(il) && gctx.model.layers[il].attn_k_norm) {
+            w_k_norm = gctx.model.layers[il].attn_k_norm;
+        } else if (!hparams.has_kv(il) && hparams.kv_source(il) < (int32_t) gctx.model.layers.size() &&
+                gctx.model.layers[hparams.kv_source(il)].attn_k_norm) {
+            w_k_norm = gctx.model.layers[hparams.kv_source(il)].attn_k_norm;
+        } else if (cparams.ctx_other) {
+            const auto * model_other = llama_get_model(cparams.ctx_other);
+            const int32_t il_src = (int32_t) model_other->hparams.n_layer_all - 1;
+            w_k_norm = model_other->layers[il_src].attn_k_norm;
+        }
+        GGML_ASSERT(w_k_norm != nullptr);
+        const int64_t n_rot_half = n_rot_k_eq_v / 2;
+        const int64_t n_half     = w_k_norm->ne[0] / 2;
+        ggml_tensor * w_r0 = ggml_view_1d(ctx0, w_k_norm, n_rot_half, 0);
+        ggml_tensor * w_r1 = ggml_view_1d(ctx0, w_k_norm, n_rot_half, n_half * w_k_norm->nb[0]);
+        k_eq_v_norm_r = ggml_concat(ctx0, w_r0, w_r1, 0);
+    }
+
     ggml_tensor * cur = gctx.build_attn_mha(q, k, v, kq_b, kq_mask, kv_rows, sinks, v_mla, 0, kq_scale, il, bias_table, bias_indices,
-            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
+            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il), k_eq_v_pos, k_eq_v_norm_r, n_rot_k_eq_v);
     gctx.cb(cur, "kqv_out", il);
 
     if (v_rot) {
         cur = llama_mul_mat_hadamard(ctx0, cur, v_rot);
     } else if (mctx_cur->get_n_rot_k_eq_v() > 0 && k_rot) {
-        cur = llama_mul_mat_hadamard(ctx0, cur, k_rot);
+        if (k_eq_v_no_kr) {
+            const int64_t n_embd_head = q_cur->ne[0];
+            const int64_t n_head      = q_cur->ne[1];
+            const int64_t n_rows_out  = cur->ne[1];
+            const int64_t n_rot       = (int64_t) mctx_cur->get_n_rot_k_eq_v();
+            const int64_t n_unrot     = n_embd_head - n_rot;
+            ggml_tensor * cur3 = ggml_reshape_3d(ctx0, cur, n_embd_head, n_head, n_rows_out);
+            ggml_tensor * o_u  = ggml_view_3d(ctx0, cur3, n_unrot, n_head, n_rows_out, cur3->nb[1], cur3->nb[2], 0);
+            ggml_tensor * o_r  = ggml_view_3d(ctx0, cur3, n_rot,   n_head, n_rows_out, cur3->nb[1], cur3->nb[2], n_unrot * cur3->nb[0]);
+            o_u = llama_mul_mat_hadamard(ctx0, o_u, k_rot);
+            cur = ggml_reshape_2d(ctx0, ggml_concat(ctx0, o_u, o_r, 0), n_embd_head * n_head, n_rows_out);
+        } else {
+            cur = llama_mul_mat_hadamard(ctx0, cur, k_rot);
+        }
     }
 
     if (wo) {
@@ -4084,6 +4157,10 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
     {
         inp->self_k_idxs = mctx_cur->get_base()->build_input_k_idxs(ctx0, ubatch);
         inp->self_v_idxs = mctx_cur->get_base()->build_input_v_idxs(ctx0, ubatch);
+
+        if (mctx_cur->get_base()->get_k_eq_v_no_kr()) {
+            inp->self_k_pos = mctx_cur->get_base()->build_input_k_pos(ctx0);
+        }
 
         inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur->get_base(), ubatch, cparams);
     }
