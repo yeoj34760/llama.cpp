@@ -5,6 +5,9 @@
 #include "fattn-vec.cuh"
 #include "fattn.cuh"
 
+#include <mutex>
+#include <vector>
+
 #if !defined(GGML_USE_MUSA)
 
 // one list per group of ncols1 queries: a column is selected if any query of the group can see it
@@ -858,4 +861,58 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 
 bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
     return ggml_cuda_get_best_fattn_kernel(device, dst) != BEST_FATTN_KERNEL_NONE;
+}
+
+struct ggml_cuda_k_eq_v_scratch_buf {
+    void * ptr = nullptr;
+    size_t cap = 0;
+    std::vector<void *> retired;
+
+    ~ggml_cuda_k_eq_v_scratch_buf() {
+        for (void * p : retired) {
+            cudaFree(p);
+        }
+        if (ptr) {
+            cudaFree(ptr);
+        }
+    }
+};
+
+half * ggml_cuda_fattn_get_k_eq_v_scratch(int device, size_t nbytes, cudaStream_t stream) {
+    static std::mutex mtx;
+    static ggml_cuda_k_eq_v_scratch_buf bufs[GGML_CUDA_MAX_DEVICES];
+
+    std::lock_guard<std::mutex> lock(mtx);
+    auto & b = bufs[device];
+
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    cudaStreamIsCapturing(stream, &cap_status);
+    const bool capturing = cap_status != cudaStreamCaptureStatusNone;
+
+    if (!capturing && !b.retired.empty()) {
+        CUDA_CHECK(cudaDeviceSynchronize());
+        for (void * p : b.retired) {
+            CUDA_CHECK(cudaFree(p));
+        }
+        b.retired.clear();
+    }
+
+    if (b.cap < nbytes) {
+        if (b.ptr) {
+            if (capturing) {
+                b.retired.push_back(b.ptr);
+            } else {
+                CUDA_CHECK(cudaDeviceSynchronize());
+                CUDA_CHECK(cudaFree(b.ptr));
+            }
+            b.ptr = nullptr;
+            b.cap = 0;
+        }
+        const size_t gran = 16ULL * 1024 * 1024;
+        const size_t alloc_bytes = ((nbytes + gran - 1) / gran) * gran;
+        CUDA_CHECK(cudaMalloc(&b.ptr, alloc_bytes));
+        b.cap = alloc_bytes;
+    }
+
+    return (half *) b.ptr;
 }

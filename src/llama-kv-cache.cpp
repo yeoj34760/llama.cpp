@@ -427,6 +427,7 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
     }
 
     std::map<ggml_backend_buffer_type_t, ggml_context_ptr> ctx_map;
+    std::map<std::pair<ggml_backend_buffer_type_t, uint32_t>, ggml_tensor *> rot_map;
     for (auto & layer : layers) {
         for (bool is_k : { true, false }) {
             const uint32_t n_rot = is_k ? n_rot_k : n_rot_v;
@@ -436,18 +437,23 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
             }
 
             const auto buft = ggml_backend_buffer_get_type(cache->buffer);
-            auto & ctx = ctx_map[buft];
-            if (!ctx) {
-                ggml_init_params params = { 2*layers.size()*ggml_tensor_overhead(), nullptr, true };
-                ctx.reset(ggml_init(params));
+            const auto key  = std::make_pair(buft, n_rot);
+            auto it = rot_map.find(key);
+            if (it == rot_map.end()) {
+                auto & ctx = ctx_map[buft];
                 if (!ctx) {
-                    throw std::runtime_error("failed to create ggml context for rotation matrices");
+                    ggml_init_params params = { 4*ggml_tensor_overhead(), nullptr, true };
+                    ctx.reset(ggml_init(params));
+                    if (!ctx) {
+                        throw std::runtime_error("failed to create ggml context for rotation matrices");
+                    }
                 }
-            }
 
-            auto * rot = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, n_rot, n_rot);
-            ggml_format_name(rot, "cache_%s%s_rot_l%d", name_tag, is_k ? "k" : "v", layer.il);
-            (is_k ? layer.k_rot : layer.v_rot) = rot;
+                auto * rot = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, n_rot, n_rot);
+                ggml_format_name(rot, "cache_%srot_%u", name_tag, n_rot);
+                it = rot_map.emplace(key, rot).first;
+            }
+            (is_k ? layer.k_rot : layer.v_rot) = it->second;
         }
     }
 
@@ -459,12 +465,8 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
     }
 
     if (!attn_rot_bufs.no_alloc) {
-        for (const auto & layer : layers) {
-            for (auto * t : { layer.k_rot, layer.v_rot }) {
-                if (t) {
-                    ggml_backend_tensor_set(t, attn_rot_hadamard.at(t->ne[0]).data(), 0, ggml_nbytes(t));
-                }
-            }
+        for (const auto & [key, t] : rot_map) {
+            ggml_backend_tensor_set(t, attn_rot_hadamard.at(t->ne[0]).data(), 0, ggml_nbytes(t));
         }
     }
 }

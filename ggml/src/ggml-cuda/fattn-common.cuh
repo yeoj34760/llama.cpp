@@ -81,6 +81,9 @@ struct ggml_cuda_flash_attn_ext_f16_extra_data {
     uintptr_t end;
 };
 
+// per-device shared F16 scratch for on-the-fly K=V RoPE (avoids duplicating 640 MiB across target and MTP contexts)
+half * ggml_cuda_fattn_get_k_eq_v_scratch(int device, size_t nbytes, cudaStream_t stream);
+
 struct ggml_cuda_flash_attn_ext_kv_overlap {
     bool    valid       = false;
     int64_t delta_elems = 0;
@@ -142,12 +145,7 @@ static inline ggml_cuda_flash_attn_ext_f16_extra_data ggml_cuda_flash_attn_ext_g
     data.end = (uintptr_t) dst->data + ggml_nbytes(dst);
 
     if (ggml_flash_attn_ext_has_k_eq_v_rope(dst)) {
-        const int64_t n_rot     = ggml_get_op_params_i32(dst, 6);
-        const int64_t union_ne0 = K->ne[0] + n_rot;
-        data.end = GGML_PAD(data.end, 128);
-        data.K   = data.end;
-        data.V   = data.end + n_rot * sizeof(half);
-        data.end += union_ne0 * K->ne[1] * K->ne[2] * K->ne[3] * sizeof(half);
+        // allocated on demand from the per-device shared scratch buffer
         return data;
     }
 
@@ -1495,9 +1493,9 @@ void launch_fattn(
         const int64_t union_ne0 = K->ne[0] + n_rot;
         const size_t  ts        = ggml_type_size(K->type);
 
-        GGML_ASSERT(f16_extra.K != 0 && f16_extra.V != 0);
         GGML_ASSERT(K->nb[0] == ts);
-        half * KV_f16 = (half *) f16_extra.K;
+        const size_t scratch_bytes = (size_t) union_ne0 * K->ne[1] * K->ne[2] * K->ne[3] * sizeof(half);
+        half * KV_f16 = ggml_cuda_fattn_get_k_eq_v_scratch(id, scratch_bytes, main_stream);
 
         to_fp16_strided_cuda_t to_fp16_strided = ggml_get_to_fp16_strided_cuda(K->type);
         GGML_ASSERT(to_fp16_strided != nullptr);
