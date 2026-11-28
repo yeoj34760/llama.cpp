@@ -494,10 +494,12 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
             if (inp_attn->mctx->get_base()->get_k_eq_v_no_kr() && inp_attn->self_k_rot[il]) {
                 o_U = llama_mul_mat_hadamard(ctx0, o_U, inp_attn->self_k_rot[il]);
             }
+            // materialize o_R so cur can be freed before assembling o_h0 and o_h1
+            ggml_tensor * o_R  = ggml_cont(ctx0, slice_dim0(cur, 2 * n_unrot_half, 2 * n_rot_half));
             ggml_tensor * o_u0 = slice_dim0(o_U, 0, n_unrot_half);
             ggml_tensor * o_u1 = slice_dim0(o_U, n_unrot_half, n_unrot_half);
-            ggml_tensor * o_r0 = slice_dim0(cur, 2 * n_unrot_half, n_rot_half);
-            ggml_tensor * o_r1 = slice_dim0(cur, 2 * n_unrot_half + n_rot_half, n_rot_half);
+            ggml_tensor * o_r0 = slice_dim0(o_R, 0, n_rot_half);
+            ggml_tensor * o_r1 = slice_dim0(o_R, n_rot_half, n_rot_half);
 
             ggml_tensor * o_h0 = ggml_concat(ctx0, o_r0, o_u0, 0);
             ggml_tensor * o_h1 = ggml_concat(ctx0, o_r1, o_u1, 0);

@@ -759,6 +759,21 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
         }
     }
 
+    // pre-allocate multi-consumer leaf inputs (e.g. cross-backend input copies) at low offsets to avoid pinning fragmentation
+    for (int i = 0; i < graph->n_nodes; i++) {
+        struct ggml_tensor * node = graph->nodes[i];
+        int buffer_id = get_node_buffer_id(node_buffer_ids, i);
+        for (int j = 0; j < GGML_MAX_SRC; j++) {
+            struct ggml_tensor * src = node->src[j];
+            if (src == NULL || src->op != GGML_OP_NONE || ggml_impl_is_view(src) || src->buffer != NULL) {
+                continue;
+            }
+            if (ggml_gallocr_hash_get(galloc, src)->n_children > 1) {
+                ggml_gallocr_allocate_node(galloc, src, buffer_id);
+            }
+        }
+    }
+
     // allocate tensors
     for (int i = 0; i < graph->n_nodes; i++) {
         struct ggml_tensor * node = graph->nodes[i];
