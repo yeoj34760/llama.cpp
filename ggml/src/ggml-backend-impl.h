@@ -134,6 +134,9 @@ extern "C" {
         // the backend can keep references to the tensor itself until the scheduler splits the next graph
         struct ggml_tensor * (*add_scratch)(void * user_data, size_t nbytes, struct ggml_tensor * first, struct ggml_tensor * last);
 
+        // mark an intermediate node whose output buffer is never read or written because it is committed to a fused kernel
+        void (*elide_node)(void * user_data, struct ggml_tensor * node);
+
         void * user_data;
     };
 

@@ -1219,6 +1219,11 @@ struct ggml_backend_sched {
     // copy of the graph with modified inputs
     struct ggml_cgraph graph;
 
+    // intermediate nodes committed to fused kernels whose output buffers are elided
+    struct ggml_tensor ** elided_nodes;
+    int n_elided_nodes;
+    int elided_capacity;
+
     // graph splits
     struct ggml_backend_sched_split * splits;
     int n_splits;
@@ -1899,12 +1904,17 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
     // TODO: this may create many small allocations in the scheduler, restructure to use a flat array
     struct optimize_state {
         ggml_context * ctx;
+        ggml_backend_sched_t sched;
         // node -> tensors kept allocated until the node has been computed
         std::unordered_map<ggml_tensor *, std::vector<ggml_tensor *>> alloc_deps;
         // node -> scratch tensors allocated before the node is computed
         std::unordered_map<ggml_tensor *, std::vector<ggml_tensor *>> scratch;
+        // nodes elided from buffer allocation
+        std::unordered_set<ggml_tensor *> elided;
     } opt_state;
     opt_state.ctx = sched->ctx;
+    opt_state.sched = sched;
+    sched->n_elided_nodes = 0;
 
     struct ggml_backend_graph_optimize_params opt_params = {
         /* .add_alloc_dep = */ [](void * user_data, ggml_tensor * tensor, ggml_tensor * until) {
@@ -1924,6 +1934,21 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
             // the scratch tensor has no other users, the dep at `last` is what frees it
             state.alloc_deps[last].push_back(t);
             return t;
+        },
+        /* .elide_node    = */ [](void * user_data, ggml_tensor * node) {
+            auto & state = *(optimize_state *) user_data;
+            if (node == nullptr || node->data != nullptr || node->buffer != nullptr) {
+                return;
+            }
+            if (state.elided.insert(node).second) {
+                ggml_backend_sched_t s = state.sched;
+                if (s->n_elided_nodes >= s->elided_capacity) {
+                    s->elided_capacity = std::max(64, s->elided_capacity * 2);
+                    s->elided_nodes = (ggml_tensor **) realloc(s->elided_nodes, s->elided_capacity * sizeof(ggml_tensor *));
+                    GGML_ASSERT(s->elided_nodes != NULL);
+                }
+                s->elided_nodes[s->n_elided_nodes++] = node;
+            }
         },
         /* .user_data     = */ &opt_state,
     };
@@ -2011,9 +2036,11 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                 }
             }
 
-            assert(graph_copy->size > graph_copy->n_nodes);
-            sched->node_backend_ids[graph_copy->n_nodes] = tensor_backend_id(graph->nodes[j]);
-            graph_copy->nodes[graph_copy->n_nodes++] = graph->nodes[j];
+            if (!opt_state.elided.count(graph->nodes[j])) {
+                assert(graph_copy->size > graph_copy->n_nodes);
+                sched->node_backend_ids[graph_copy->n_nodes] = tensor_backend_id(graph->nodes[j]);
+                graph_copy->nodes[graph_copy->n_nodes++] = graph->nodes[j];
+            }
 
             if (alloc_deps.empty()) {
                 continue;
@@ -2106,6 +2133,21 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
             }
         }
     }
+
+    struct elide_guard {
+        ggml_tensor ** nodes;
+        int n;
+        elide_guard(ggml_tensor ** nodes, int n) : nodes(nodes), n(n) {
+            for (int i = 0; i < n; i++) {
+                nodes[i]->data = (void *) 1;
+            }
+        }
+        ~elide_guard() {
+            for (int i = 0; i < n; i++) {
+                nodes[i]->data = nullptr;
+            }
+        }
+    } guard(sched->elided_nodes, sched->n_elided_nodes);
 
     // allocate graph
     if (backend_ids_changed || !ggml_gallocr_alloc_graph(sched->galloc, &sched->graph)) {
@@ -2467,6 +2509,7 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
     for (int i = 0; i < sched->splits_capacity; i++) {
         free(sched->splits[i].inputs);
     }
+    free(sched->elided_nodes);
     free(sched->splits);
     free(sched->graph_inputs);
     free(sched->hv_tensor_backend_ids);
@@ -2506,7 +2549,13 @@ void ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgr
 
     ggml_backend_sched_split_graph(sched, measure_graph);
 
+    for (int i = 0; i < sched->n_elided_nodes; i++) {
+        sched->elided_nodes[i]->data = (void *) 1;
+    }
     ggml_gallocr_reserve_n_size(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids, sizes);
+    for (int i = 0; i < sched->n_elided_nodes; i++) {
+        sched->elided_nodes[i]->data = nullptr;
+    }
 }
 
 bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph) {
@@ -2517,7 +2566,14 @@ bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph *
 
     ggml_backend_sched_split_graph(sched, measure_graph);
 
-    if (!ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
+    for (int i = 0; i < sched->n_elided_nodes; i++) {
+        sched->elided_nodes[i]->data = (void *) 1;
+    }
+    const bool ok = ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids);
+    for (int i = 0; i < sched->n_elided_nodes; i++) {
+        sched->elided_nodes[i]->data = nullptr;
+    }
+    if (!ok) {
         return false;
     }
 

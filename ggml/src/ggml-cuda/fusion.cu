@@ -290,10 +290,15 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
     const int           cc   = ggml_cuda_info().devices[device].cc;
 
     // For MUL_MAT_ID: the MMVQ/MMQ choice of ggml_cuda_mul_mat_id, with the nominal tiles of all experts (the per-expert token counts are only known on the GPU).
+    const bool    force_fused = (up->data == nullptr || gate->data == nullptr);
     const bool    is_id     = up->op == GGML_OP_MUL_MAT_ID;
     const int64_t ncols     = is_id ? y->ne[2]    : y->ne[1];
     const int64_t nchannels = is_id ? x_up->ne[2] : y->ne[2]*y->ne[3];
     const bool    use_mmvq  = is_id ? ncols <= get_mmvq_mmid_max_batch(x_up->type, cc) : ggml_cuda_should_use_mmvq(x_up->type, cc, ncols);
+    if (force_fused) {
+        // intermediates were elided at graph_optimize time; fused MMQ is mandatory
+        return true;
+    }
     // do not fuse the matmuls that few-row MMQ takes in ggml_cuda_mul_mat; for MUL_MAT_ID the fused MMQ keeps the expert gate and up
     if (!is_id && ggml_cuda_should_use_mmq_few(x_up, y, nullptr, cc)) {
         return false;
@@ -822,6 +827,9 @@ static bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
                                                  const int           out_count,
                                                  const bool          is_topk_moe = false) {
     auto nodes_overlap = [&](const ggml_tensor * a, const ggml_tensor * b) {
+        if (a->buffer == nullptr || b->buffer == nullptr) {
+            return false;
+        }
         const int64_t a_start = (int64_t) a->data;
         const int64_t a_end   = a_start + ggml_backend_buft_get_alloc_size(a->buffer->buft, a);
 
@@ -2521,6 +2529,16 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                             params->add_alloc_dep(params->user_data, cgraph->nodes[k]->src[j], glu);
                         }
                     }
+                }
+                if (params->elide_node &&
+                        ggml_can_fuse_subgraph(cgraph, i, { up->op, up->op, GGML_OP_GLU }, { i + 2 }) &&
+                        ggml_get_op_params_i32(up, 1) == GGML_HINT_NONE &&
+                        ggml_get_op_params_i32(gate, 1) == GGML_HINT_NONE &&
+                        up->src[0]->buffer != nullptr && gate->src[0]->buffer != nullptr &&
+                        ggml_backend_buffer_get_usage(up->src[0]->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
+                        ggml_backend_buffer_get_usage(gate->src[0]->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+                    params->elide_node(params->user_data, gate);
+                    params->elide_node(params->user_data, up);
                 }
                 i += 2;
                 continue;

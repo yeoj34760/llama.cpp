@@ -365,6 +365,13 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
                 ? inp_attn->mctx->get_base()->get_n_rot_k_eq_v()
                 : 0;
 
+        // project K before Q's [q_R | q_U] unpack so attn_norm (10.5 MiB) is freed before Qcur peaks
+        ggml_tensor * Kcur_pre = nullptr;
+        if (n_rot_k_eq_v > 0 && hparams.has_kv(il) && !qkv_fused && !model.layers[il].wv) {
+            Kcur_pre = build_lora_mm(model.layers[il].wk, cur);
+            ggml_build_forward_expand(gf, Kcur_pre);
+        }
+
         auto slice_dim0 = [&](ggml_tensor * t, int64_t offset, int64_t len) {
             return ggml_view_3d(ctx0, t, len, t->ne[1], t->ne[2], t->nb[1], t->nb[2], offset * t->nb[0]);
         };
@@ -409,7 +416,7 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
                 Kcur = ggml_cont(ctx0, ggml_view_2d(ctx0, qkv_fused, k_dim, n_tokens, qkv_fused->nb[1], q_dim * esize));
                 Vcur = ggml_cont(ctx0, ggml_view_2d(ctx0, qkv_fused, v_dim, n_tokens, qkv_fused->nb[1], (q_dim + k_dim) * esize));
             } else {
-                Kcur = build_lora_mm(model.layers[il].wk, cur);
+                Kcur = Kcur_pre ? Kcur_pre : build_lora_mm(model.layers[il].wk, cur);
                 Vcur = model.layers[il].wv
                        ? build_lora_mm(model.layers[il].wv, cur)
                        : Kcur; // if v_proj is not present, use Kcur as Vcur

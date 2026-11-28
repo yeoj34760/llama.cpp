@@ -628,15 +628,30 @@ static void ggml_gallocr_allocate_node(ggml_gallocr_t galloc, struct ggml_tensor
         assert(hn->addr.offset == 0);
 
         // try to reuse a parent's buffer (inplace)
-        if (ggml_op_can_inplace(node->op)) {
+        const bool can_inplace_fwht =
+            node->op == GGML_OP_MUL_MAT &&
+            ggml_get_op_params_i32(node, 1) == GGML_HINT_SRC0_IS_HADAMARD &&
+            node->src[0] != NULL && node->src[1] != NULL &&
+            node->src[0]->type == GGML_TYPE_F32 &&
+            node->src[1]->type == GGML_TYPE_F32 &&
+            node->type == GGML_TYPE_F32 &&
+            (node->src[0]->ne[0] == 64 || node->src[0]->ne[0] == 128 || node->src[0]->ne[0] == 256 || node->src[0]->ne[0] == 512) &&
+            ggml_is_contiguous(node->src[1]) && ggml_is_contiguous(node) &&
+            ggml_are_same_shape(node->src[1], node) &&
+            strncmp(ggml_backend_buft_name(galloc->bufts[buffer_id]), "CUDA", 4) == 0;
+        if (ggml_op_can_inplace(node->op) || can_inplace_fwht) {
             for (int i = 0; i < GGML_MAX_SRC; i++) {
+                if (can_inplace_fwht && i != 1) {
+                    continue;
+                }
                 struct ggml_tensor * parent = node->src[i];
                 if (parent == NULL) {
                     continue;
                 }
 
                 // if the node's data is external, then we cannot re-use it
-                if (!ggml_gallocr_is_own(galloc, parent)) {
+                struct ggml_tensor * parent_owner = ggml_impl_is_view(parent) ? parent->view_src : parent;
+                if (!ggml_gallocr_is_own(galloc, parent_owner)) {
                     AT_PRINTF("not reusing parent %s for %s as %p is external\n", parent->name, node->name, parent->data);
                     continue;
                 }
@@ -657,11 +672,11 @@ static void ggml_gallocr_allocate_node(ggml_gallocr_t galloc, struct ggml_tensor
                     if (ggml_impl_is_view(parent)) {
                         struct ggml_tensor * view_src = parent->view_src;
                         struct hash_node * view_src_hn = ggml_gallocr_hash_get(galloc, view_src);
-                        if (view_src_hn->n_views == 1 && view_src_hn->n_children == 0 && view_src->data == parent->data) {
+                        if (view_src_hn->n_views == 1 && view_src_hn->n_children == 0 && parent->view_offs == 0 &&
+                                view_src_hn->buffer_id == buffer_id) {
                             AT_PRINTF("reusing view parent %s (%s) for %s\n", parent->name, view_src->name, node->name);
-                            assert(view_src_hn->addr.chunk == p_hn->addr.chunk && view_src_hn->addr.offset == p_hn->addr.offset);
-                            hn->buffer_id = p_hn->buffer_id;
-                            hn->addr = p_hn->addr;
+                            hn->buffer_id = view_src_hn->buffer_id;
+                            hn->addr = view_src_hn->addr;
                             p_hn->allocated = false; // avoid freeing the parent
                             view_src_hn->allocated = false;
                             ggml_gallocr_free_extra_space(galloc, node, view_src);
