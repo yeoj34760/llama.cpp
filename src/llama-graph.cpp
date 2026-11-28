@@ -36,7 +36,7 @@ static ggml_tensor * build_attn_inp_kq_mask(
         const llama_ubatch & ubatch,
         const llama_cparams & cparams,
         bool force_f16 = false) {
-    const auto n_kv     = mctx->get_n_kv();
+    const auto n_kv     = mctx->get_n_kv() + mctx->get_n_kv_stage();
     const auto n_tokens = ubatch.n_tokens;
     const auto n_stream = cparams.kv_unified ? 1 : ubatch.n_seqs_unq;
 
@@ -55,7 +55,7 @@ static bool can_reuse_kq_mask(
         const llama_kv_cache_context * mctx,
         const llama_ubatch & ubatch,
         const llama_cparams & cparams) {
-    const auto n_kv     = mctx->get_n_kv();
+    const auto n_kv     = mctx->get_n_kv() + mctx->get_n_kv_stage();
     const auto n_tokens = ubatch.n_tokens;
     const auto n_stream = cparams.kv_unified ? 1 : ubatch.n_seqs_unq;
 
@@ -865,6 +865,14 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
         }
     }
 
+    if (self_stage_idxs_swa && self_stage_idxs_swa->buffer) {
+        GGML_ASSERT(ggml_backend_buffer_is_host(self_stage_idxs_swa->buffer));
+        int64_t * data = (int64_t *) self_stage_idxs_swa->data;
+        for (int64_t i = 0; i < (int64_t) ubatch->n_tokens; ++i) {
+            data[i] = i;
+        }
+    }
+
     mctx->get_swa()->set_input_attn_mask(self_attn_mask_swa, ubatch, cparams.causal_attn);
 }
 
@@ -893,6 +901,11 @@ bool llm_graph_input_attn_kv_iswa::can_reuse(const llm_graph_params & params) {
     if (self_k_idxs_swa && self_k_idxs_swa->buffer) {
         res &= self_k_idxs_swa->ne[0] == params.ubatch.n_tokens;
       //res &= self_v_idxs_swa->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
+    }
+
+    res &= (self_stage_idxs_swa != nullptr) == mctx->get_swa()->is_staged();
+    if (self_stage_idxs_swa && self_stage_idxs_swa->buffer) {
+        res &= self_stage_idxs_swa->ne[0] == params.ubatch.n_tokens;
     }
 
     if (self_attn_mask_swa.raw && self_attn_mask_swa.raw->buffer) {
@@ -3170,7 +3183,9 @@ ggml_tensor * llm_graph_context::build_attn_mha(
          ggml_tensor * k_eq_v_pos,
          ggml_tensor * k_eq_v_norm_r,
              int32_t   n_rot_k_eq_v,
-         ggml_tensor * causal_q_pos) const {
+         ggml_tensor * causal_q_pos,
+         ggml_tensor * k_stage,
+         ggml_tensor * v_stage) const {
     const bool v_trans = v->nb[1] > v->nb[2];
 
     // split the batch into streams if needed
@@ -3184,6 +3199,10 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     q = ggml_permute(ctx0, q, 0, 2, 1, 3);
     k = ggml_permute(ctx0, k, 0, 2, 1, 3);
     v = ggml_permute(ctx0, v, 0, 2, 1, 3);
+    if (k_stage && v_stage) {
+        k_stage = ggml_permute(ctx0, k_stage, 0, 2, 1, 3);
+        v_stage = ggml_permute(ctx0, v_stage, 0, 2, 1, 3);
+    }
 
     auto dense_bias_mask = [&]() {
         ggml_tensor * table = ggml_cont(ctx0, ggml_permute(ctx0, bias_table, 1, 0, 2, 3));
@@ -3246,6 +3265,10 @@ ggml_tensor * llm_graph_context::build_attn_mha(
 
         if (causal_q_pos && k_eq_v_pos && kq_mask == nullptr && bias_table == nullptr) {
             ggml_flash_attn_ext_add_causal_pos(cur, causal_q_pos, k_eq_v_pos);
+        }
+
+        if (k_stage && v_stage) {
+            ggml_flash_attn_ext_add_kv_stage(cur, k_stage, v_stage);
         }
 
         if (bias_table) {
@@ -3829,24 +3852,32 @@ static ggml_tensor * build_attn_iswa_impl(
         GGML_ASSERT(mctx_cur->get_n_kv() == gctx.n_tokens);
     }
 
-    const bool store_kv = !use_kv_cur || hparams.n_layer_kv_from_start >= 0;
+    const bool store_kv   = !use_kv_cur || hparams.n_layer_kv_from_start >= 0;
+    const bool swa_staged = is_swa && store_kv && k_cur && v_cur && mctx_cur->is_staged();
 
     // optionally store to KV cache
-    if (store_kv && k_cur) {
-        const auto & k_idxs = is_swa ? inp->get_k_idxs_swa() : inp->get_k_idxs();
+    if (swa_staged) {
+        ggml_build_forward_expand(gf, mctx_cur->cpy_k_stage(ctx0, k_cur, inp->self_stage_idxs_swa));
+        ggml_build_forward_expand(gf, mctx_cur->cpy_v_stage(ctx0, v_cur, inp->self_stage_idxs_swa));
+    } else {
+        if (store_kv && k_cur) {
+            const auto & k_idxs = is_swa ? inp->get_k_idxs_swa() : inp->get_k_idxs();
 
-        ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
-    }
+            ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
+        }
 
-    if (store_kv && v_cur) {
-        const auto & v_idxs = is_swa ? inp->get_v_idxs_swa() : inp->get_v_idxs();
+        if (store_kv && v_cur) {
+            const auto & v_idxs = is_swa ? inp->get_v_idxs_swa() : inp->get_v_idxs();
 
-        ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
+            ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
+        }
     }
 
     ggml_tensor * q = q_cur;
     ggml_tensor * k = use_kv_cur ? k_cur : mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = use_kv_cur ? v_cur : mctx_cur->get_v(ctx0, il);
+    ggml_tensor * k_stage = swa_staged ? mctx_cur->get_k_stage(ctx0, il) : nullptr;
+    ggml_tensor * v_stage = swa_staged ? mctx_cur->get_v_stage(ctx0, il) : nullptr;
 
     ggml_tensor * k_eq_v_pos    = nullptr;
     ggml_tensor * k_eq_v_norm_r = nullptr;
@@ -3877,8 +3908,15 @@ static ggml_tensor * build_attn_iswa_impl(
     ggml_tensor * causal_q_pos = (!is_swa && k_eq_v_no_kr && kq_mask == nullptr) ? inp->self_q_pos : nullptr;
 
     ggml_tensor * cur = gctx.build_attn_mha(q, k, v, kq_b, kq_mask, kv_rows, sinks, v_mla, 0, kq_scale, il, bias_table, bias_indices,
-            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il), k_eq_v_pos, k_eq_v_norm_r, n_rot_k_eq_v, causal_q_pos);
+            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il), k_eq_v_pos, k_eq_v_norm_r, n_rot_k_eq_v, causal_q_pos, k_stage, v_stage);
     gctx.cb(cur, "kqv_out", il);
+
+    if (swa_staged) {
+        // commit staged K/V rows to the layer's persistent SWA ring after FA finishes reading it
+        ggml_build_forward_expand(gf, cur);
+        ggml_build_forward_expand(gf, mctx_cur->commit_k_stage(ctx0, inp->get_k_idxs_swa(), il, k_cur->ne[2]));
+        ggml_build_forward_expand(gf, mctx_cur->commit_v_stage(ctx0, inp->get_v_idxs_swa(), il, v_cur->ne[2]));
+    }
 
     if (v_rot) {
         cur = llama_mul_mat_hadamard(ctx0, cur, v_rot);
@@ -4158,6 +4196,12 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
 
         inp->self_k_idxs_swa = mctx_cur->get_swa()->build_input_k_idxs(ctx0, ubatch);
         inp->self_v_idxs_swa = mctx_cur->get_swa()->build_input_v_idxs(ctx0, ubatch);
+
+        if (mctx_cur->get_swa()->is_staged()) {
+            inp->self_stage_idxs_swa = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, ubatch.n_tokens);
+            ggml_set_input(inp->self_stage_idxs_swa);
+            ggml_set_name(inp->self_stage_idxs_swa, "attn_inp_stage_idxs_swa");
+        }
 
         inp->self_attn_mask_swa = build_attn_inp_attn_mask(ctx0, mctx_cur->get_swa(), ubatch, cparams);
     }

@@ -4126,7 +4126,7 @@ struct ggml_tensor * ggml_set_rows(
     GGML_ASSERT(b->ne[2] % c->ne[1] == 0);
     GGML_ASSERT(b->ne[3] % c->ne[2] == 0);
     GGML_ASSERT(c->ne[3] == 1);
-    GGML_ASSERT(b->type == GGML_TYPE_F32 || b->type == GGML_TYPE_F16 || b->type == GGML_TYPE_BF16);
+    GGML_ASSERT(b->type == GGML_TYPE_F32 || b->type == GGML_TYPE_F16 || b->type == GGML_TYPE_BF16 || b->type == a->type);
     GGML_ASSERT(c->type == GGML_TYPE_I64 || c->type == GGML_TYPE_I32);
 
     GGML_ASSERT(ggml_is_contiguous_rows(a));
@@ -5713,6 +5713,26 @@ void ggml_flash_attn_ext_add_causal_pos(
 
 bool ggml_flash_attn_ext_has_causal_pos(const struct ggml_tensor * a) {
     return a->op == GGML_OP_FLASH_ATTN_EXT && ggml_get_op_params_i32(a, 10) != 0;
+}
+
+void ggml_flash_attn_ext_add_kv_stage(
+        struct ggml_tensor * a,
+        struct ggml_tensor * k_stage,
+        struct ggml_tensor * v_stage) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(a->src[8] == NULL && a->src[9] == NULL);
+    GGML_ASSERT(k_stage != NULL && v_stage != NULL);
+    GGML_ASSERT(k_stage->type == a->src[1]->type && v_stage->type == a->src[2]->type);
+    GGML_ASSERT(k_stage->ne[0] == a->src[1]->ne[0] && k_stage->ne[2] == a->src[1]->ne[2] && k_stage->ne[3] == a->src[1]->ne[3]);
+    GGML_ASSERT(v_stage->ne[0] == a->src[2]->ne[0] && v_stage->ne[2] == a->src[2]->ne[2] && v_stage->ne[3] == a->src[2]->ne[3]);
+    GGML_ASSERT(k_stage->ne[1] == v_stage->ne[1]);
+    a->src[8] = k_stage;
+    a->src[9] = v_stage;
+    ggml_set_op_params_i32(a, 11, 1);
+}
+
+bool ggml_flash_attn_ext_has_kv_stage(const struct ggml_tensor * a) {
+    return a->op == GGML_OP_FLASH_ATTN_EXT && ggml_get_op_params_i32(a, 11) != 0;
 }
 
 // ggml_flash_attn_back

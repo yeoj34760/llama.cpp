@@ -2342,6 +2342,14 @@ extern "C" {
 
     GGML_API bool ggml_flash_attn_ext_has_causal_pos(const struct ggml_tensor * a);
 
+    // attach staged KV rows appended after K and V
+    GGML_API void ggml_flash_attn_ext_add_kv_stage(
+            struct ggml_tensor * a,
+            struct ggml_tensor * k_stage,
+            struct ggml_tensor * v_stage);
+
+    GGML_API bool ggml_flash_attn_ext_has_kv_stage(const struct ggml_tensor * a);
+
     // TODO: needs to be adapted to ggml_flash_attn_ext
     GGML_API struct ggml_tensor * ggml_flash_attn_back(
             struct ggml_context * ctx,

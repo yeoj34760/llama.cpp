@@ -392,12 +392,77 @@ void set_rows_cuda<half, int64_t>(ggml_backend_cuda_context & ctx, const ggml_te
     }
 }
 
+template <typename idx_t>
+static __global__ void k_set_rows_raw(
+        const char  * __restrict__ src0,
+        const idx_t * __restrict__ src1,
+        char        * __restrict__ dst,
+        const int64_t row_bytes,
+        const int64_t ne01,
+        const int64_t ne02,
+        const int64_t ne11,
+        const int64_t ne12,
+        const size_t  nb01,
+        const size_t  nb02,
+        const size_t  nb03,
+        const size_t  nb10,
+        const size_t  nb11,
+        const size_t  nb12,
+        const size_t  nb1,
+        const size_t  nb2,
+        const size_t  nb3) {
+    const int64_t row_idx = blockIdx.x;
+    const int64_t i01 = row_idx % ne01;
+    const int64_t tmp = row_idx / ne01;
+    const int64_t i02 = tmp % ne02;
+    const int64_t i03 = tmp / ne02;
+
+    const int64_t i11 = i02 % ne11;
+    const int64_t i12 = i03 % ne12;
+    const idx_t dst_row = *(const idx_t *) ((const char *) src1 + i01 * nb10 + i11 * nb11 + i12 * nb12);
+
+    const char * s = src0 + i01 * nb01 + i02 * nb02 + i03 * nb03;
+    char       * d = dst  + (size_t) dst_row * nb1 + i02 * nb2 + i03 * nb3;
+
+    const int64_t n_u32 = row_bytes / 4;
+    const uint32_t * s4 = (const uint32_t *) s;
+    uint32_t       * d4 = (uint32_t *) d;
+    for (int64_t j = threadIdx.x; j < n_u32; j += blockDim.x) {
+        d4[j] = s4[j];
+    }
+    for (int64_t j = n_u32 * 4 + threadIdx.x; j < row_bytes; j += blockDim.x) {
+        d[j] = s[j];
+    }
+}
+
 void ggml_cuda_op_set_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
 
-    GGML_ASSERT(src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_BF16 || (src0->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F16));
+    GGML_ASSERT(src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_BF16 || src0->type == dst->type);
     GGML_ASSERT(src1->type == GGML_TYPE_I64 || src1->type == GGML_TYPE_I32);
+
+    if (src0->type == dst->type && src0->type != GGML_TYPE_F32 && src0->type != GGML_TYPE_F16 && src0->type != GGML_TYPE_BF16) {
+        GGML_TENSOR_BINARY_OP_LOCALS
+        const int64_t row_bytes = ggml_row_size(dst->type, ne00);
+        const int64_t n_rows    = ne01 * ne02 * ne03;
+        if (n_rows > 0 && row_bytes > 0) {
+            const dim3 grid((uint32_t) n_rows);
+            const dim3 block(CUDA_SET_ROWS_BLOCK_SIZE);
+            if (src1->type == GGML_TYPE_I64) {
+                k_set_rows_raw<int64_t><<<grid, block, 0, ctx.stream()>>>(
+                    (const char *) src0->data, (const int64_t *) src1->data, (char *) dst->data,
+                    row_bytes, ne01, ne02, ne11, ne12,
+                    nb01, nb02, nb03, nb10, nb11, nb12, nb1, nb2, nb3);
+            } else {
+                k_set_rows_raw<int32_t><<<grid, block, 0, ctx.stream()>>>(
+                    (const char *) src0->data, (const int32_t *) src1->data, (char *) dst->data,
+                    row_bytes, ne01, ne02, ne11, ne12,
+                    nb01, nb02, nb03, nb10, nb11, nb12, nb1, nb2, nb3);
+            }
+        }
+        return;
+    }
 
     if (src0->type == GGML_TYPE_F32) {
         if (src1->type == GGML_TYPE_I64) {

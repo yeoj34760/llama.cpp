@@ -573,6 +573,7 @@ public:
     ggml_tensor * self_q_pos      = nullptr; // I32 [n_tokens] for maskless causal FA
     ggml_tensor * self_k_idxs_swa = nullptr; // I64 [n_batch]
     ggml_tensor * self_v_idxs_swa = nullptr; // I64 [n_batch] or [n_batch*n_embd_v_gqa]
+    ggml_tensor * self_stage_idxs_swa = nullptr; // I64 [n_tokens] for shared SWA staging
 
     llm_attn_mask self_attn_mask;
     llm_attn_mask self_attn_mask_swa;
@@ -1367,7 +1368,9 @@ struct llm_graph_context {
             ggml_tensor * k_eq_v_pos = nullptr,
             ggml_tensor * k_eq_v_norm_r = nullptr,
                 int32_t   n_rot_k_eq_v = 0,
-            ggml_tensor * causal_q_pos = nullptr) const;
+            ggml_tensor * causal_q_pos = nullptr,
+            ggml_tensor * k_stage = nullptr,
+            ggml_tensor * v_stage = nullptr) const;
 
     llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
 

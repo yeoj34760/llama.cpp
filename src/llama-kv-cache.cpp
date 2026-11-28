@@ -80,9 +80,10 @@ llama_kv_cache::llama_kv_cache(
     const  layer_reuse_cb & reuse,
     const  layer_share_cb & share,
                const char * name_tag,
-                     bool   is_indexer) :
+                     bool   is_indexer,
+                 uint32_t   n_stage_swa) :
     model(model), hparams(hparams), v_trans(v_trans),
-    n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
+    n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), n_stage_swa(n_stage_swa), is_indexer(is_indexer),
     attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
     other(static_cast<llama_kv_cache *>(mem_other)),
     v_cells_impl(other ? other->v_cells_impl : std::make_shared<llama_kv_cells_vec>()),
@@ -309,6 +310,23 @@ llama_kv_cache::llama_kv_cache(
 
             LLAMA_LOG_DEBUG("%s: - layer %3d: reuse layer %d, is_swa = %d\n", __func__, il, il_reuse, hparams.is_swa(il));
         }
+    }
+
+    // allocate shared SWA staging buffer (one K and one V shared across all SWA layers)
+    if (n_stage_swa > 0 && !layers.empty()) {
+        const auto & l0 = layers[0];
+        auto * dev = offload ? model.dev_layer(l0.il) : nullptr;
+        ggml_backend_buffer_type_t buft = dev ? ggml_backend_dev_buffer_type(dev) : ggml_backend_cpu_buffer_type();
+        ggml_context * ctx = ctx_for_buft(buft);
+        GGML_ASSERT(ctx != nullptr);
+        k_stage = ggml_new_tensor_3d(ctx, type_k, l0.k->ne[0], n_stage_swa, 1);
+        v_stage = l0.v ? ggml_new_tensor_3d(ctx, type_v, l0.v->ne[0], n_stage_swa, 1) : nullptr;
+        ggml_format_name(k_stage, "cache_%sk_stage", name_tag);
+        if (v_stage) {
+            ggml_format_name(v_stage, "cache_%sv_stage", name_tag);
+        }
+        v_cells_staged_mask.resize(1);
+        v_cells_staged_mask[0].resize(kv_size + n_stage_swa);
     }
 
     // allocate the tensors and initialize the buffers to avoid NaNs in the padding
@@ -548,6 +566,7 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
         return;
     }
 
+
     GGML_ASSERT(seq_id_src >= 0 && (size_t) seq_id_src < seq_to_stream.size());
     GGML_ASSERT(seq_id_dst >= 0 && (size_t) seq_id_dst < seq_to_stream.size());
 
@@ -640,6 +659,7 @@ void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
         return;
     }
 
+
     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
 
     auto & cells = v_cells[seq_to_stream[seq_id]];
@@ -666,6 +686,7 @@ void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, ll
     if (other) {
         return;
     }
+
 
     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
     GGML_ASSERT(hparams.n_pos_per_embd() == 1 && "seq_add() is only supported for n_pos_per_embd() == 1");
@@ -716,6 +737,7 @@ void llama_kv_cache::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, in
     if (other) {
         return;
     }
+
 
     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
     GGML_ASSERT(hparams.n_pos_per_embd() == 1 && "seq_div() is only supported for n_pos_per_embd() == 1");
@@ -1101,6 +1123,16 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
 
         uint32_t n_tested = 0;
 
+        const bool use_stage = n_stage_swa > 0 && n_stream == 1 && !cont &&
+                n_tokens > 64 && n_tokens <= n_stage_swa && n_tokens <= n_swa && ubatch.n_seqs_unq == 1;
+        llama_pos stage_p_max = -1;
+        if (use_stage) {
+            res.is_staged = true;
+            for (uint32_t i = 0; i < n_tokens; ++i) {
+                stage_p_max = std::max(stage_p_max, ubatch.pos[i]);
+            }
+        }
+
         // for continuous slots, we test that all tokens in the ubatch fit, starting from the current head
         // for non-continuous slots, we test the tokens one by one
         const uint32_t n_test = cont ? n_tokens : 1;
@@ -1140,9 +1172,10 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
 
                     if (!can_use) {
                         const llama_seq_id seq_id_cell = cells.seq_get(idx);
+                        const llama_pos ref_p_max = use_stage ? std::max(cells.seq_pos_max(seq_id_cell), stage_p_max) : cells.seq_pos_max(seq_id_cell);
 
                         // SWA mask
-                        if (llama_hparams::is_masked_swa(n_swa, swa_type, pos_cell, cells.seq_pos_max(seq_id_cell) + 1)) {
+                        if (llama_hparams::is_masked_swa(n_swa, swa_type, pos_cell, ref_p_max + 1)) {
                             can_use = true;
                         }
                     }
@@ -1186,6 +1219,36 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
+    }
+
+    if (sinfo.is_staged) {
+        // snapshot pre-overwrite ring cells plus staged batch rows for mask construction
+        const auto & src = v_cells[0];
+        auto & dst = v_cells_staged_mask[0];
+        dst.reset();
+        const uint32_t ring_sz = src.size();
+        for (uint32_t i = 0; i < ring_sz; ++i) {
+            if (!src.is_empty(i)) {
+                dst.pos_set(i, src.pos_get(i));
+                if (has_cell_ext()) {
+                    dst.ext_set(i, src.ext_get(i));
+                }
+                dst.seq_add(i, src.seq_get(i));
+            }
+        }
+        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+            const uint32_t idx = ring_sz + i;
+            dst.pos_set(idx, ubatch.pos[i]);
+            if (ubatch.is_pos_2d()) {
+                llama_kv_cell_ext ext;
+                ext.x = ubatch.pos[i + ubatch.n_tokens*2];
+                ext.y = ubatch.pos[i + ubatch.n_tokens];
+                dst.ext_set(idx, ext);
+            }
+            for (int32_t s = 0; s < ubatch.n_seq_id[i]; ++s) {
+                dst.seq_add(idx, ubatch.seq_id[i][s]);
+            }
+        }
     }
 
     // keep track of the max sequence position that we would overwrite with this ubatch
@@ -1317,6 +1380,10 @@ uint32_t llama_kv_cache::get_n_rot_k_eq_v() const {
 
 bool llama_kv_cache::get_k_eq_v_no_kr() const {
     return k_eq_v_no_kr;
+}
+
+uint32_t llama_kv_cache::get_n_stage_swa() const {
+    return n_stage_swa;
 }
 
 ggml_type llama_kv_cache::type_k() const {
@@ -1538,6 +1605,30 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
             ggml_row_size(v->type, kv_size*n_embd_v_gqa)*sinfo.s0);
 }
 
+ggml_tensor * llama_kv_cache::get_k_stage(ggml_context * ctx, int32_t il, uint32_t n_stage) const {
+    GGML_ASSERT(k_stage != nullptr && n_stage <= n_stage_swa);
+    const uint64_t n_embd_head_k = hparams.n_embd_head_k(il);
+    const uint64_t n_embd_k_gqa  = k_stage->ne[0];
+    return ggml_view_4d(ctx, k_stage,
+            n_embd_head_k, hparams.n_head_kv(il), n_stage, 1,
+            ggml_row_size(k_stage->type, n_embd_head_k),
+            ggml_row_size(k_stage->type, n_embd_k_gqa),
+            ggml_row_size(k_stage->type, n_embd_k_gqa * n_stage_swa),
+            0);
+}
+
+ggml_tensor * llama_kv_cache::get_v_stage(ggml_context * ctx, int32_t il, uint32_t n_stage) const {
+    GGML_ASSERT(v_stage != nullptr && !v_trans && n_stage <= n_stage_swa);
+    const uint64_t n_embd_head_v = hparams.n_embd_head_v(il);
+    const uint64_t n_embd_v_gqa  = v_stage->ne[0];
+    return ggml_view_4d(ctx, v_stage,
+            n_embd_head_v, hparams.n_head_kv(il), n_stage, 1,
+            ggml_row_size(v_stage->type, n_embd_head_v),
+            ggml_row_size(v_stage->type, n_embd_v_gqa),
+            ggml_row_size(v_stage->type, n_embd_v_gqa * n_stage_swa),
+            0);
+}
+
 ggml_tensor * llama_kv_cache::get_k_scale(int32_t il) const {
     if (!ggml_needs_scale(type_k())) {
         return nullptr;
@@ -1647,6 +1738,44 @@ ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggm
     v_cur = ggml_reshape_2d(ctx, v_cur, 1, ggml_nelements(v_cur));
 
     return ggml_set_rows(ctx, v_view, v_cur, v_idxs);
+}
+
+ggml_tensor * llama_kv_cache::cpy_k_stage(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * stage_idxs) const {
+    GGML_ASSERT(k_stage != nullptr);
+    const int64_t n_embd_head = k_cur->ne[0];
+    const int64_t n_head      = k_cur->ne[1];
+    const int64_t n_tokens    = k_cur->ne[2];
+    const int64_t n_embd_gqa  = n_embd_head * n_head;
+    GGML_ASSERT(ggml_row_size(k_cur->type, n_embd_head) == k_cur->nb[1]);
+    k_cur = ggml_view_2d(ctx, k_cur, n_embd_gqa, n_tokens, k_cur->nb[2], 0);
+    return ggml_set_rows(ctx, k_stage, k_cur, stage_idxs);
+}
+
+ggml_tensor * llama_kv_cache::cpy_v_stage(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * stage_idxs) const {
+    GGML_ASSERT(v_stage != nullptr && !v_trans);
+    const int64_t n_embd_head = v_cur->ne[0];
+    const int64_t n_head      = v_cur->ne[1];
+    const int64_t n_tokens    = v_cur->ne[2];
+    const int64_t n_embd_gqa  = n_embd_head * n_head;
+    GGML_ASSERT(ggml_row_size(v_cur->type, n_embd_head) == v_cur->nb[1]);
+    v_cur = ggml_view_2d(ctx, v_cur, n_embd_gqa, n_tokens, v_cur->nb[2], 0);
+    return ggml_set_rows(ctx, v_stage, v_cur, stage_idxs);
+}
+
+ggml_tensor * llama_kv_cache::commit_k_stage(ggml_context * ctx, ggml_tensor * k_idxs, int32_t il, int64_t n_tokens) const {
+    GGML_ASSERT(k_stage != nullptr && n_stream == 1);
+    const int32_t ikv = map_layer_ids.at(il);
+    ggml_tensor * k = layers[ikv].k;
+    ggml_tensor * src = ggml_view_2d(ctx, k_stage, k_stage->ne[0], n_tokens, k_stage->nb[1], 0);
+    return ggml_set_rows(ctx, k, src, k_idxs);
+}
+
+ggml_tensor * llama_kv_cache::commit_v_stage(ggml_context * ctx, ggml_tensor * v_idxs, int32_t il, int64_t n_tokens) const {
+    GGML_ASSERT(v_stage != nullptr && !v_trans && n_stream == 1);
+    const int32_t ikv = map_layer_ids.at(il);
+    ggml_tensor * v = layers[ikv].v;
+    ggml_tensor * src = ggml_view_2d(ctx, v_stage, v_stage->ne[0], n_tokens, v_stage->nb[1], 0);
+    return ggml_set_rows(ctx, v, src, v_idxs);
 }
 
 ggml_tensor * llama_kv_cache::build_input_k_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const {
@@ -2013,7 +2142,7 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
     }
 }
 
-void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
+void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn, bool is_staged) const {
     // fill the cell rows of each slice
     if (attn_mask.rows && attn_mask.rows->buffer) {
         GGML_ASSERT(ggml_backend_buffer_is_host(attn_mask.rows->buffer));
@@ -2063,7 +2192,7 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
         const args_set_input_attn_mask args = {
             /*.hparams          =*/ hparams,
             /*.ubatch           =*/ ubatch,
-            /*.v_cells          =*/ v_cells,
+            /*.v_cells          =*/ is_staged ? v_cells_staged_mask : v_cells,
             /*.seq_to_stream    =*/ seq_to_stream,
             /*.n_swa            =*/ n_swa,
             /*.swa_type         =*/ swa_type,
@@ -2325,6 +2454,9 @@ size_t llama_kv_cache::size_k_bytes() const {
     for (const auto & layer : layers) {
         size_k_bytes += ggml_nbytes(layer.k);
     }
+    if (k_stage) {
+        size_k_bytes += ggml_nbytes(k_stage);
+    }
 
     return size_k_bytes;
 }
@@ -2334,6 +2466,9 @@ size_t llama_kv_cache::size_v_bytes() const {
 
     for (const auto & layer : layers) {
         size_v_bytes += layer.v ? ggml_nbytes(layer.v) : 0;
+    }
+    if (v_stage) {
+        size_v_bytes += ggml_nbytes(v_stage);
     }
 
     return size_v_bytes;
@@ -2464,6 +2599,7 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
         return;
     }
 
+
     if ((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) && swa_type == LLAMA_SWA_TYPE_NONE) {
         return;
     }
@@ -2544,6 +2680,7 @@ const slot_info_vec_t *   sinfos_in) {
     if (other) {
         return;
     }
+
 
     if ((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) && swa_type == LLAMA_SWA_TYPE_NONE) {
         return;
@@ -3203,7 +3340,12 @@ llama_kv_cache_context::llama_kv_cache_context(
     n_kv = kv->get_size();
 
     // worst case for graph reservation, only a unified cache splits into per-sequence lists
-    n_kv_rows = kv->get_n_stream() == 1 ? n_kv : 0;
+    if (kv->get_n_stage_swa() > 0) {
+        n_kv_stage = kv->get_n_stage_swa();
+        n_kv_rows  = 0;
+    } else {
+        n_kv_rows = kv->get_n_stream() == 1 ? n_kv : 0;
+    }
 
     const uint32_t n_stream = kv->get_n_stream();
 
@@ -3211,6 +3353,7 @@ llama_kv_cache_context::llama_kv_cache_context(
     sinfos.resize(1);
     sinfos[0].s0 = 0;
     sinfos[0].s1 = n_stream - 1;
+    sinfos[0].is_staged = n_kv_stage > 0;
     sinfos[0].idxs.resize(n_stream);
     for (uint32_t s = 0; s < n_stream; ++s) {
         sinfos[0].strm.push_back(s);
@@ -3257,8 +3400,15 @@ bool llama_kv_cache_context::apply() {
     }
 
     kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
-    n_kv      = kv->get_n_kv(sinfos[i_cur]);
-    n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
+    if (sinfos[i_cur].is_staged) {
+        n_kv       = kv->get_size();
+        n_kv_stage = GGML_PAD(ubatches[i_cur].n_tokens, 64);
+        n_kv_rows  = 0;
+    } else {
+        n_kv       = kv->get_n_kv(sinfos[i_cur]);
+        n_kv_stage = 0;
+        n_kv_rows  = kv->get_n_kv_rows(ubatches[i_cur]);
+    }
 
     return true;
 }
@@ -3281,12 +3431,24 @@ uint32_t llama_kv_cache_context::get_n_kv_rows() const {
     return n_kv_rows;
 }
 
+uint32_t llama_kv_cache_context::get_n_kv_stage() const {
+    return n_kv_stage;
+}
+
+bool llama_kv_cache_context::is_staged() const {
+    return n_kv_stage > 0;
+}
+
 uint32_t llama_kv_cache_context::get_n_rot_k_eq_v() const {
     return kv->get_n_rot_k_eq_v();
 }
 
 bool llama_kv_cache_context::get_k_eq_v_no_kr() const {
     return kv->get_k_eq_v_no_kr();
+}
+
+uint32_t llama_kv_cache_context::get_n_stage_swa() const {
+    return kv->get_n_stage_swa();
 }
 
 ggml_type llama_kv_cache_context::type_k() const {
@@ -3305,6 +3467,14 @@ ggml_tensor * llama_kv_cache_context::get_v(ggml_context * ctx, int32_t il) cons
     return kv->get_v(ctx, il, n_kv, sinfos[i_cur]);
 }
 
+ggml_tensor * llama_kv_cache_context::get_k_stage(ggml_context * ctx, int32_t il) const {
+    return kv->get_k_stage(ctx, il, n_kv_stage);
+}
+
+ggml_tensor * llama_kv_cache_context::get_v_stage(ggml_context * ctx, int32_t il) const {
+    return kv->get_v_stage(ctx, il, n_kv_stage);
+}
+
 ggml_tensor * llama_kv_cache_context::get_k_scale(int32_t il) const {
     return kv->get_k_scale(il);
 }
@@ -3319,6 +3489,22 @@ ggml_tensor * llama_kv_cache_context::cpy_k(ggml_context * ctx, ggml_tensor * k_
 
 ggml_tensor * llama_kv_cache_context::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il) const {
     return kv->cpy_v(ctx, v_cur, v_idxs, il, sinfos[i_cur]);
+}
+
+ggml_tensor * llama_kv_cache_context::cpy_k_stage(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * stage_idxs) const {
+    return kv->cpy_k_stage(ctx, k_cur, stage_idxs);
+}
+
+ggml_tensor * llama_kv_cache_context::cpy_v_stage(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * stage_idxs) const {
+    return kv->cpy_v_stage(ctx, v_cur, stage_idxs);
+}
+
+ggml_tensor * llama_kv_cache_context::commit_k_stage(ggml_context * ctx, ggml_tensor * k_idxs, int32_t il, int64_t n_tokens) const {
+    return kv->commit_k_stage(ctx, k_idxs, il, n_tokens);
+}
+
+ggml_tensor * llama_kv_cache_context::commit_v_stage(ggml_context * ctx, ggml_tensor * v_idxs, int32_t il, int64_t n_tokens) const {
+    return kv->commit_v_stage(ctx, v_idxs, il, n_tokens);
 }
 
 ggml_tensor * llama_kv_cache_context::build_input_k_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const {
@@ -3357,8 +3543,8 @@ void llama_kv_cache_context::set_input_k_pos(ggml_tensor * dst) const {
     kv->set_input_k_pos(dst, n_kv, sinfos[i_cur]);
 }
 
-void llama_kv_cache_context::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
-    kv->set_input_attn_mask(attn_mask, ubatch, causal_attn);
+void llama_kv_cache_context::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn, bool is_staged_override) const {
+    kv->set_input_attn_mask(attn_mask, ubatch, causal_attn, is_staged_override || is_staged());
 }
 
 void llama_kv_cache_context::set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const {

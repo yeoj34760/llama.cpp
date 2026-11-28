@@ -73,6 +73,8 @@ public:
             idxs.clear();
         }
 
+        bool is_staged = false;
+
         // check if indices are contiguous starting from head()
         bool is_contiguous() const {
             if (idxs.empty() || idxs[0].empty()) {
@@ -116,7 +118,9 @@ public:
         // a model can hold more than one cache, so the tensor names have to stay unique
                  const char *   name_tag = "",
         // lightning indexer keys are rotated with the indexer RoPE parameters
-                       bool   is_indexer = false);
+                       bool   is_indexer = false,
+        // shared staging rows for SWA prefill batches (0 disables staging)
+                   uint32_t   n_stage_swa = 0);
 
     ~llama_kv_cache() = default;
 
@@ -165,6 +169,7 @@ public:
 
     uint32_t get_n_rot_k_eq_v() const;
     bool     get_k_eq_v_no_kr() const;
+    uint32_t get_n_stage_swa()  const;
 
     ggml_type type_k() const;
     ggml_type type_v() const;
@@ -209,6 +214,8 @@ public:
     // get views of the current state of the cache
     ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
     ggml_tensor * get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
+    ggml_tensor * get_k_stage(ggml_context * ctx, int32_t il, uint32_t n_stage) const;
+    ggml_tensor * get_v_stage(ggml_context * ctx, int32_t il, uint32_t n_stage) const;
 
     ggml_tensor * get_k_scale(int32_t il) const;
     ggml_tensor * get_v_scale(int32_t il) const;
@@ -216,6 +223,10 @@ public:
     // store k_cur and v_cur in the cache based on the provided head location
     ggml_tensor * cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const;
     ggml_tensor * cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il, const slot_info & sinfo) const;
+    ggml_tensor * cpy_k_stage(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * stage_idxs) const;
+    ggml_tensor * cpy_v_stage(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * stage_idxs) const;
+    ggml_tensor * commit_k_stage(ggml_context * ctx, ggml_tensor * k_idxs, int32_t il, int64_t n_tokens) const;
+    ggml_tensor * commit_v_stage(ggml_context * ctx, ggml_tensor * v_idxs, int32_t il, int64_t n_tokens) const;
 
     //
     // preparation API
@@ -252,7 +263,7 @@ public:
 
     void set_input_k_shift(ggml_tensor * dst) const;
 
-    void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const;
+    void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn, bool is_staged = false) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
 
     // pools of kpool consecutive tokens of a sequence, in the order of their positions, for a pooled indexer (hy_v4_flash)
@@ -305,6 +316,11 @@ private:
 
     // SWA
     const uint32_t n_swa = 0;
+    const uint32_t n_stage_swa = 0;
+
+    ggml_tensor * k_stage = nullptr;
+    ggml_tensor * v_stage = nullptr;
+    mutable std::vector<llama_kv_cells> v_cells_staged_mask;
 
     const bool is_indexer = false;
 
@@ -437,8 +453,11 @@ public:
 
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_rows() const;
+    uint32_t get_n_kv_stage() const;
+    bool     is_staged() const;
     uint32_t get_n_rot_k_eq_v() const;
     bool     get_k_eq_v_no_kr() const;
+    uint32_t get_n_stage_swa()  const;
 
     ggml_type type_k() const;
     ggml_type type_v() const;
@@ -446,6 +465,8 @@ public:
     // get views of the current state of the cache
     ggml_tensor * get_k(ggml_context * ctx, int32_t il) const;
     ggml_tensor * get_v(ggml_context * ctx, int32_t il) const;
+    ggml_tensor * get_k_stage(ggml_context * ctx, int32_t il) const;
+    ggml_tensor * get_v_stage(ggml_context * ctx, int32_t il) const;
 
     ggml_tensor * get_k_scale(int32_t il) const;
     ggml_tensor * get_v_scale(int32_t il) const;
@@ -458,6 +479,10 @@ public:
     //   - v_idxs [n_tokens] or [n_tokens*n_embd_v_gqa] depending if V cache is transposed
     ggml_tensor * cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il) const;
     ggml_tensor * cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il) const;
+    ggml_tensor * cpy_k_stage(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * stage_idxs) const;
+    ggml_tensor * cpy_v_stage(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * stage_idxs) const;
+    ggml_tensor * commit_k_stage(ggml_context * ctx, ggml_tensor * k_idxs, int32_t il, int64_t n_tokens) const;
+    ggml_tensor * commit_v_stage(ggml_context * ctx, ggml_tensor * v_idxs, int32_t il, int64_t n_tokens) const;
 
     // create destination indices for each head of the current batch for where it would be written in the KV cache
     // the indices address the global KV cache (not per stream) - this is not relevant for the user of this API, but
@@ -474,7 +499,7 @@ public:
     void set_input_k_pos (ggml_tensor * dst) const;
 
     void set_input_k_shift   (ggml_tensor * dst) const;
-    void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const;
+    void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn, bool is_staged = false) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
     void set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
             const llama_ubatch * ubatch, uint32_t kpool) const;
@@ -518,4 +543,6 @@ private:
 
     // see llama_kv_cache::get_n_kv_rows
     uint32_t n_kv_rows = 0;
+
+    uint32_t n_kv_stage = 0;
 };

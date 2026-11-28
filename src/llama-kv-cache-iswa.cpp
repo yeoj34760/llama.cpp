@@ -71,6 +71,7 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
     // note: the SWA cache is always padded to 256 for performance
     //       https://github.com/ggml-org/llama.cpp/issues/17037
     uint32_t size_swa = GGML_PAD(std::min(size_base, hparams.n_swa*(unified ? n_seq_max : 1) + n_ubatch), 256);
+    uint32_t n_stage_swa = 0;
 
     // when using full-size SWA cache, we set the SWA cache size to be equal to the base cache size
     if (swa_full) {
@@ -78,6 +79,48 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
                 __func__, "https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055");
 
         size_swa = size_base;
+    } else if (mem_other == nullptr && unified && n_seq_max == 1 && offload && !v_trans &&
+               hparams.swa_type == LLAMA_SWA_TYPE_STANDARD && hparams.n_swa > 0 &&
+               n_ubatch > 64 && size_base > hparams.n_swa + 64) {
+        const char * env_swa_stage = std::getenv("LLAMA_SWA_SHARED_STAGE");
+        const bool want_swa_stage = env_swa_stage == nullptr || std::atoi(env_swa_stage) != 0;
+        if (want_swa_stage) {
+            bool can_stage = true;
+            uint32_t n_swa_layers = 0;
+            uint32_t ref_k = 0;
+            uint32_t ref_v = 0;
+            ggml_backend_dev_t ref_dev = nullptr;
+            for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
+                if (!filter_swa(il)) {
+                    continue;
+                }
+                if (reuse && reuse(il) >= 0) {
+                    continue;
+                }
+                auto * dev = model.dev_layer(il);
+                const char * dname = dev ? ggml_backend_dev_name(dev) : "";
+                if (strncmp(dname, "CUDA", 4) != 0) {
+                    can_stage = false;
+                    break;
+                }
+                if (n_swa_layers == 0) {
+                    ref_k   = hparams.n_embd_k_gqa(il);
+                    ref_v   = hparams.n_embd_v_gqa(il);
+                    ref_dev = dev;
+                } else if (hparams.n_embd_k_gqa(il) != ref_k || hparams.n_embd_v_gqa(il) != ref_v || dev != ref_dev) {
+                    can_stage = false;
+                    break;
+                }
+                ++n_swa_layers;
+            }
+            if (can_stage && n_swa_layers > 1) {
+                const uint32_t ring_size = GGML_PAD(hparams.n_swa + 64, 64);
+                if (ring_size < size_swa) {
+                    size_swa    = ring_size;
+                    n_stage_swa = GGML_PAD(n_ubatch, 64);
+                }
+            }
+        }
     }
 
     LLAMA_LOG_INFO("%s: creating non-SWA KV cache, size = %u cells\n", __func__, size_base);
@@ -97,12 +140,12 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
             v_trans, offload, unified, size_base, n_seq_max,
             0, LLAMA_SWA_TYPE_NONE, mem_other_base, filter_base, reuse, share);
 
-    LLAMA_LOG_INFO("%s: creating     SWA KV cache, size = %u cells\n", __func__, size_swa);
+    LLAMA_LOG_INFO("%s: creating     SWA KV cache, size = %u cells (shared stage = %u)\n", __func__, size_swa, n_stage_swa);
 
     kv_swa = std::make_unique<llama_kv_cache>(
             model, no_alloc, hparams, type_k, type_v,
             v_trans, offload, unified, size_swa, n_seq_max,
-            hparams.n_swa, hparams.swa_type, mem_other_swa, filter_swa, reuse, share);
+            hparams.n_swa, hparams.swa_type, mem_other_swa, filter_swa, reuse, share, "", false, n_stage_swa);
 }
 
 void llama_kv_cache_iswa::clear(bool data) {

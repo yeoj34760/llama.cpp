@@ -1400,8 +1400,13 @@ void launch_fattn(
     const ggml_tensor * bias_table   = has_bias ? dst->src[6] : nullptr;
     const ggml_tensor * bias_indices = has_bias ? dst->src[7] : nullptr;
 
+    const bool has_kv_stage = ggml_flash_attn_ext_has_kv_stage(dst);
+    const ggml_tensor * K_stage = has_kv_stage ? dst->src[8] : nullptr;
+    const ggml_tensor * V_stage = has_kv_stage ? dst->src[9] : nullptr;
+    const int64_t total_ne1 = has_kv_stage ? (K->ne[1] + K_stage->ne[1]) : K->ne[1];
+
     // with kv_rows the kernel iterates over the mask columns and reads K/V rows through kv_rows
-    const int64_t n_kv_cols = kv_rows ? kv_rows->ne[0] : K->ne[1];
+    const int64_t n_kv_cols = kv_rows ? kv_rows->ne[0] : total_ne1;
     GGML_ASSERT(!kv_rows || !use_sparse);
 
     ggml_tensor * KQV = dst;
@@ -1525,6 +1530,52 @@ void launch_fattn(
         nb21   = nb11;
         nb22   = nb12;
         nb23   = nb13;
+    } else if (has_kv_stage) {
+        GGML_ASSERT(K->ne[3] == 1 && V->ne[3] == 1 && !V_is_K_view);
+        GGML_ASSERT(ggml_is_contiguously_allocated(K) && ggml_is_contiguously_allocated(K_stage));
+        GGML_ASSERT(ggml_is_contiguously_allocated(V) && ggml_is_contiguously_allocated(V_stage));
+
+        const size_t n_elem_K_ring  = (size_t) ggml_nelements(K);
+        const size_t n_elem_K_stage = (size_t) ggml_nelements(K_stage);
+        const size_t n_elem_V_ring  = (size_t) ggml_nelements(V);
+        const size_t n_elem_V_stage = (size_t) ggml_nelements(V_stage);
+
+        const size_t bytes_K = (n_elem_K_ring + n_elem_K_stage) * sizeof(half);
+        const size_t bytes_V = (n_elem_V_ring + n_elem_V_stage) * sizeof(half);
+        const size_t off_V   = GGML_PAD(bytes_K, 128);
+        char * scratch_base  = (char *) ggml_cuda_fattn_get_f16_scratch(id, off_V + bytes_V, main_stream);
+
+        half * K_f16 = (half *) scratch_base;
+        if (K->type == GGML_TYPE_F16) {
+            CUDA_CHECK(cudaMemcpyAsync(K_f16,                 K_data,        n_elem_K_ring  * sizeof(half), cudaMemcpyDeviceToDevice, main_stream));
+            CUDA_CHECK(cudaMemcpyAsync(K_f16 + n_elem_K_ring, K_stage->data, n_elem_K_stage * sizeof(half), cudaMemcpyDeviceToDevice, main_stream));
+        } else {
+            to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(K->type);
+            to_fp16(K_data,        K_f16,                 n_elem_K_ring,  main_stream);
+            to_fp16(K_stage->data, K_f16 + n_elem_K_ring, n_elem_K_stage, main_stream);
+            const size_t bs = ggml_blck_size(K->type);
+            const size_t ts = ggml_type_size(K->type);
+            nb11 = nb11 * bs * sizeof(half) / ts;
+            nb12 = nb12 * bs * sizeof(half) / ts;
+        }
+        nb13   = total_ne1 * nb11;
+        K_data = (char *) K_f16;
+
+        half * V_f16 = (half *) (scratch_base + off_V);
+        if (V->type == GGML_TYPE_F16) {
+            CUDA_CHECK(cudaMemcpyAsync(V_f16,                 V_data,        n_elem_V_ring  * sizeof(half), cudaMemcpyDeviceToDevice, main_stream));
+            CUDA_CHECK(cudaMemcpyAsync(V_f16 + n_elem_V_ring, V_stage->data, n_elem_V_stage * sizeof(half), cudaMemcpyDeviceToDevice, main_stream));
+        } else {
+            to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(V->type);
+            to_fp16(V_data,        V_f16,                 n_elem_V_ring,  main_stream);
+            to_fp16(V_stage->data, V_f16 + n_elem_V_ring, n_elem_V_stage, main_stream);
+            const size_t bs = ggml_blck_size(V->type);
+            const size_t ts = ggml_type_size(V->type);
+            nb21 = nb21 * bs * sizeof(half) / ts;
+            nb22 = nb22 * bs * sizeof(half) / ts;
+        }
+        nb23   = total_ne1 * nb21;
+        V_data = (char *) V_f16;
     } else {
         const size_t bytes_K = (need_f16_K && K->type != GGML_TYPE_F16) ? (size_t) ggml_nelements(K) * sizeof(half) : 0;
         const size_t bytes_V = (need_f16_V && V->type != GGML_TYPE_F16 && !V_is_K_view) ? (size_t) ggml_nelements(V) * sizeof(half) : 0;
