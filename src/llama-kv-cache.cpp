@@ -432,7 +432,8 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
         for (bool is_k : { true, false }) {
             const uint32_t n_rot = is_k ? n_rot_k : n_rot_v;
             auto * cache = is_k ? layer.k : layer.v;
-            if (!n_rot || !cache) {
+            auto * & rot_ptr = is_k ? layer.k_rot : layer.v_rot;
+            if (!n_rot || !cache || rot_ptr != nullptr) {
                 continue;
             }
 

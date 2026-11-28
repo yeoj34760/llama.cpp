@@ -2515,7 +2515,13 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             ggml_tensor * up   = glu->src[1];
             const bool ok = (gate == cgraph->nodes[i] && up == cgraph->nodes[i + 1]) || (gate == cgraph->nodes[i + 1] && up == cgraph->nodes[i]);
             if (ok && ggml_cuda_mul_mat_q_fusion_matches(up, gate, glu, cuda_ctx->device)) {
-                add_alloc_deps(i, i + 2);
+                for (int k = i; k < i + 2; ++k) {
+                    for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                        if (cgraph->nodes[k]->src[j]) {
+                            params->add_alloc_dep(params->user_data, cgraph->nodes[k]->src[j], glu);
+                        }
+                    }
+                }
                 i += 2;
                 continue;
             }

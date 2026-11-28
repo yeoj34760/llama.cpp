@@ -391,6 +391,9 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
             ggml_tensor * w_U  = ggml_concat(ctx0, w_u0, w_u1, 0);
 
             q_U  = ggml_mul(ctx0, q_U, w_U);
+            if (inp_attn->mctx->get_base()->get_k_eq_v_no_kr() && inp_attn->self_k_rot[il]) {
+                q_U = llama_mul_mat_hadamard(ctx0, q_U, inp_attn->self_k_rot[il]);
+            }
             Qcur = ggml_concat(ctx0, q_R, q_U, 0);
         }
 
@@ -435,6 +438,9 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
 
                 ggml_tensor * v_U  = ggml_concat(ctx0, v_u0, v_u1, 0);
                 ggml_tensor * v_R  = ggml_concat(ctx0, v_r0, v_r1, 0);
+                if (inp_attn->self_k_rot[il]) {
+                    v_U = llama_mul_mat_hadamard(ctx0, v_U, inp_attn->self_k_rot[il]);
+                }
 
                 Kcur = ggml_concat(ctx0, v_U, v_R, 0);
                 Vcur = nullptr;
@@ -484,8 +490,12 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
 
             // un-permute attention output from [U | R] back to [r0 | u0 | r1 | u1]
             cur = ggml_reshape_3d(ctx0, cur, n_embd_head, n_head, n_rows);
-            ggml_tensor * o_u0 = slice_dim0(cur, 0, n_unrot_half);
-            ggml_tensor * o_u1 = slice_dim0(cur, n_unrot_half, n_unrot_half);
+            ggml_tensor * o_U = slice_dim0(cur, 0, 2 * n_unrot_half);
+            if (inp_attn->mctx->get_base()->get_k_eq_v_no_kr() && inp_attn->self_k_rot[il]) {
+                o_U = llama_mul_mat_hadamard(ctx0, o_U, inp_attn->self_k_rot[il]);
+            }
+            ggml_tensor * o_u0 = slice_dim0(o_U, 0, n_unrot_half);
+            ggml_tensor * o_u1 = slice_dim0(o_U, n_unrot_half, n_unrot_half);
             ggml_tensor * o_r0 = slice_dim0(cur, 2 * n_unrot_half, n_rot_half);
             ggml_tensor * o_r1 = slice_dim0(cur, 2 * n_unrot_half + n_rot_half, n_rot_half);
 

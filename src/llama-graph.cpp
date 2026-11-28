@@ -3797,27 +3797,10 @@ static ggml_tensor * build_attn_iswa_impl(
     auto * k_rot = is_swa ? inp->self_k_rot_swa[il] : inp->self_k_rot[il];
     auto * v_rot = is_swa ? inp->self_v_rot_swa[il] : inp->self_v_rot[il];
 
-    if (k_rot) {
-        if (k_eq_v_no_kr) {
-            // rotate only the unrotated U segment; keep R segment unrotated for on-the-fly RoPE
-            const int64_t n_rot = (int64_t) mctx_cur->get_n_rot_k_eq_v();
-            const int64_t n_unrot_q = q_cur->ne[0] - n_rot;
-            ggml_tensor * q_r = ggml_view_3d(ctx0, q_cur, n_rot,     q_cur->ne[1], q_cur->ne[2], q_cur->nb[1], q_cur->nb[2], 0);
-            ggml_tensor * q_u = ggml_view_3d(ctx0, q_cur, n_unrot_q, q_cur->ne[1], q_cur->ne[2], q_cur->nb[1], q_cur->nb[2], n_rot * q_cur->nb[0]);
-            q_u = llama_mul_mat_hadamard(ctx0, q_u, k_rot);
-            q_cur = ggml_concat(ctx0, q_r, q_u, 0);
-            if (k_cur) {
-                const int64_t n_unrot_k = k_cur->ne[0] - n_rot;
-                ggml_tensor * v_u = ggml_view_3d(ctx0, k_cur, n_unrot_k, k_cur->ne[1], k_cur->ne[2], k_cur->nb[1], k_cur->nb[2], 0);
-                ggml_tensor * v_r = ggml_view_3d(ctx0, k_cur, n_rot,     k_cur->ne[1], k_cur->ne[2], k_cur->nb[1], k_cur->nb[2], n_unrot_k * k_cur->nb[0]);
-                v_u = llama_mul_mat_hadamard(ctx0, v_u, k_rot);
-                k_cur = ggml_concat(ctx0, v_u, v_r, 0);
-            }
-        } else {
-            q_cur = llama_mul_mat_hadamard(ctx0, q_cur, k_rot);
-            if (k_cur) {
-                k_cur = llama_mul_mat_hadamard(ctx0, k_cur, k_rot);
-            }
+    if (k_rot && !k_eq_v_no_kr) {
+        q_cur = llama_mul_mat_hadamard(ctx0, q_cur, k_rot);
+        if (k_cur) {
+            k_cur = llama_mul_mat_hadamard(ctx0, k_cur, k_rot);
         }
     }
     if (v_rot) {
@@ -3899,21 +3882,8 @@ static ggml_tensor * build_attn_iswa_impl(
 
     if (v_rot) {
         cur = llama_mul_mat_hadamard(ctx0, cur, v_rot);
-    } else if (mctx_cur->get_n_rot_k_eq_v() > 0 && k_rot) {
-        if (k_eq_v_no_kr) {
-            const int64_t n_embd_head = q_cur->ne[0];
-            const int64_t n_head      = q_cur->ne[1];
-            const int64_t n_rows_out  = cur->ne[1];
-            const int64_t n_rot       = (int64_t) mctx_cur->get_n_rot_k_eq_v();
-            const int64_t n_unrot     = n_embd_head - n_rot;
-            ggml_tensor * cur3 = ggml_reshape_3d(ctx0, cur, n_embd_head, n_head, n_rows_out);
-            ggml_tensor * o_u  = ggml_view_3d(ctx0, cur3, n_unrot, n_head, n_rows_out, cur3->nb[1], cur3->nb[2], 0);
-            ggml_tensor * o_r  = ggml_view_3d(ctx0, cur3, n_rot,   n_head, n_rows_out, cur3->nb[1], cur3->nb[2], n_unrot * cur3->nb[0]);
-            o_u = llama_mul_mat_hadamard(ctx0, o_u, k_rot);
-            cur = ggml_reshape_2d(ctx0, ggml_concat(ctx0, o_u, o_r, 0), n_embd_head * n_head, n_rows_out);
-        } else {
-            cur = llama_mul_mat_hadamard(ctx0, cur, k_rot);
-        }
+    } else if (mctx_cur->get_n_rot_k_eq_v() > 0 && k_rot && !k_eq_v_no_kr) {
+        cur = llama_mul_mat_hadamard(ctx0, cur, k_rot);
     }
 
     if (wo) {
