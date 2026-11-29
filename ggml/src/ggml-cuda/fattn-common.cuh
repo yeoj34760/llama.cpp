@@ -1903,6 +1903,13 @@ void launch_fattn(
                 blocks_num.x = nblocks_stream_k;
             }
 
+            // In chunked mode, every tile must take the same merge path: either all whole tiles
+            // (in-place merge in fattn_kernel) or all split tiles (blocks_num.x >= 2*ntiles_dst,
+            // merged in fixup). Never mix whole and split tiles in the same chunk.
+            if (use_chunked && (int) blocks_num.x != ntiles_dst && (int) blocks_num.x < 2 * ntiles_dst) {
+                blocks_num.x = ntiles_dst;
+            }
+
             if (ntiles_dst % blocks_num.x != 0) { // Fixup is only needed if the SMs work on fractional tiles.
                 chunk_needs_fixup = true;
                 const size_t need_meta = (size_t(blocks_num.x) * ncols * (2 + DV/2));
