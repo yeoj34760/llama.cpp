@@ -725,7 +725,10 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     // If Turing tensor cores are available, use them:
     if (turing_mma_available(cc)) {
         if (can_use_vector_kernel) {
-            if (!ggml_is_quantized(K->type) && !ggml_is_quantized(V->type)) {
+            const bool kv_needs_f16_dequant =
+                    ggml_is_quantized(K->type) || ggml_is_quantized(V->type) ||
+                    K->type == GGML_TYPE_F8_E4M3 || V->type == GGML_TYPE_F8_E4M3;
+            if (!kv_needs_f16_dequant) {
                 // the sparse gather exists only in the MMA kernel: (DKQ, DV, 1, 8) with GQA > 4
                 const bool sparse_decode = gqa_opt_applies && gqa_ratio > 4 &&
                     ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(K->ne[0], V->ne[0], 1, 8) &&

@@ -940,7 +940,16 @@ static __device__ __forceinline__ float ggml_cuda_ue4m3_to_fp32(uint8_t x) {
 }
 
 static __host__ __device__ __forceinline__ float ggml_cuda_f8_e4m3_to_fp32(uint8_t x) {
-#if defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    // branchless bit-exact E4M3 -> FP32 on pre-Ada GPUs to avoid slow software fp8 emulation
+    const uint32_t sign   = (uint32_t)(x & 0x80u) << 24;
+    const uint32_t mag    = (uint32_t)(x & 0x7Fu);
+    const uint32_t u_norm = (mag << 20) + (120u << 23);
+    const uint32_t u_sub  = __float_as_uint(__uint_as_float(0x3C800000u | (mag << 20)) - 0.015625f);
+    uint32_t u = (mag >= 8u) ? u_norm : u_sub;
+    u = (mag == 0x7Fu) ? 0x7FC00000u : u;
+    return __uint_as_float(sign | u);
+#elif defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     __nv_fp8_e4m3 xf;
     xf.__x = x;
     return static_cast<float>(xf);

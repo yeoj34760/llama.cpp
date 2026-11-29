@@ -524,7 +524,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
 }
 
 static __device__ __forceinline__ half2 fattn_f8_e4m3x2_to_half2(const uint16_t x) {
-#if defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#if defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     return static_cast<half2>(__nv_cvt_fp8x2_to_halfraw2(x, __NV_E4M3));
 #else
     return make_half2(ggml_cuda_f8_e4m3_to_fp32(x & 0xFF), ggml_cuda_f8_e4m3_to_fp32(x >> 8));

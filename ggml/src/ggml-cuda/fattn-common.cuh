@@ -1524,6 +1524,7 @@ void launch_fattn(
             K->type == GGML_TYPE_Q4_0;
     const bool inline_k_eq_v_rope = has_k_eq_v_rope &&
             inline_k_eq_v_type && K->type == V->type &&
+            (K->type == GGML_TYPE_F16 || Q->ne[1] <= 8) &&
             K->ne[0] == 512 && V->ne[0] == 512 &&
             K->nb[1] % sizeof(half2) == 0 && K->nb[2] % sizeof(half2) == 0 && K->nb[3] % sizeof(half2) == 0 &&
             ggml_get_op_params_i32(KQV, 6) == 128 &&
