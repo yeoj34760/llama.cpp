@@ -999,6 +999,9 @@ struct mtmd_context {
                         ggml_backend_buft_name(backends->bufts[i]), size / 1024.0 / 1024.0);
             }
         }
+        if (!no_alloc) {
+            ggml_backend_sched_release_buffers(backends->sched.get());
+        }
 
         // if both vision and audio mmproj are present, we need to validate their n_embd
         if (ctx_v && ctx_a) {

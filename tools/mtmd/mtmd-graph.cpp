@@ -432,6 +432,20 @@ ggml_tensor * mtmd_graph::build_ffn(
         ffn_op_type type_op,
         int il) const {
 
+    // Chunk long token sequences in gated FFN to cap peak up/gate compute memory.
+    constexpr int64_t ffn_chunk_tokens = 1024;
+    if (gate && down && cur->ne[1] > ffn_chunk_tokens && cur->ne[2] == 1 && cur->ne[3] == 1) {
+        const int64_t n_tok = cur->ne[1];
+        ggml_tensor * out = nullptr;
+        for (int64_t off = 0; off < n_tok; off += ffn_chunk_tokens) {
+            const int64_t n_cur = std::min(ffn_chunk_tokens, n_tok - off);
+            ggml_tensor * x = ggml_view_2d(ctx0, cur, cur->ne[0], n_cur, cur->nb[1], (size_t) off * cur->nb[1]);
+            ggml_tensor * y = build_ffn(x, up, up_b, gate, gate_b, down, down_b, type_op, il);
+            out = out ? ggml_concat(ctx0, out, y, 1) : y;
+        }
+        return out;
+    }
+
     ggml_tensor * tmp = up ? build_mm(up, cur) : cur;
     cb(tmp, "ffn_up", il);
 

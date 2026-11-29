@@ -654,6 +654,13 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
         return false;
     }
 
+    struct sched_buffer_releaser {
+        ggml_backend_sched_t sched;
+        ~sched_buffer_releaser() {
+            ggml_backend_sched_release_buffers(sched);
+        }
+    } release_guard { backends.sched.get() };
+
     // set inputs
     const auto & hparams = model.hparams;
 
