@@ -705,6 +705,28 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
                                     *ggml_cuda_mma::swizzle<stride_tile_K>(tile_K, i*stride_tile_K + 4*j + 3, i) = z;
                                 }
                             }
+                        } else if (k_eq_v_type == GGML_TYPE_Q8_0) {
+                            const int j = threadIdx.x;
+                            const int blk = 4 + (j >> 2);
+                            const int off = (j & 3) * 8;
+#pragma unroll 1
+                            for (int i0 = 0; i0 < nbatch_fa; i0 += nwarps) {
+                                const int i = i0 + threadIdx.y;
+                                if (!oob_check || i < k_VKQ_sup) {
+                                    const block_q8_0 & b = ((const block_q8_0 *) (K_h2 + (k_VKQ_0 + i) * stride_K))[blk];
+                                    const float d = __half2float(b.d);
+                                    *ggml_cuda_mma::swizzle<stride_tile_K>(tile_K, i*stride_tile_K + 4*j + 0, i) = make_half2(d * b.qs[off + 0], d * b.qs[off + 1]);
+                                    *ggml_cuda_mma::swizzle<stride_tile_K>(tile_K, i*stride_tile_K + 4*j + 1, i) = make_half2(d * b.qs[off + 2], d * b.qs[off + 3]);
+                                    *ggml_cuda_mma::swizzle<stride_tile_K>(tile_K, i*stride_tile_K + 4*j + 2, i) = make_half2(d * b.qs[off + 4], d * b.qs[off + 5]);
+                                    *ggml_cuda_mma::swizzle<stride_tile_K>(tile_K, i*stride_tile_K + 4*j + 3, i) = make_half2(d * b.qs[off + 6], d * b.qs[off + 7]);
+                                } else {
+                                    const half2 z = make_half2(0.0f, 0.0f);
+                                    *ggml_cuda_mma::swizzle<stride_tile_K>(tile_K, i*stride_tile_K + 4*j + 0, i) = z;
+                                    *ggml_cuda_mma::swizzle<stride_tile_K>(tile_K, i*stride_tile_K + 4*j + 1, i) = z;
+                                    *ggml_cuda_mma::swizzle<stride_tile_K>(tile_K, i*stride_tile_K + 4*j + 2, i) = z;
+                                    *ggml_cuda_mma::swizzle<stride_tile_K>(tile_K, i*stride_tile_K + 4*j + 3, i) = z;
+                                }
+                            }
                         } else {
                             const int j = threadIdx.x;
 #pragma unroll 1
@@ -748,6 +770,20 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
                                     *ggml_cuda_mma::swizzle<stride_tile_K>(tile_K, i*stride_tile_K + 64 + 2*j + 1, i) = fattn_f8_e4m3x2_to_half2(vu >> 16);
                                     vr0 = __half22float2(fattn_f8_e4m3x2_to_half2(row_u16[192 + j]));
                                     vr1 = __half22float2(fattn_f8_e4m3x2_to_half2(row_u16[224 + j]));
+                                } else if (k_eq_v_type == GGML_TYPE_Q8_0) {
+                                    const block_q8_0 * brow = (const block_q8_0 *) (K_h2 + i_KV * stride_K);
+                                    const block_q8_0 & bu = brow[j >> 3];
+                                    const int uoff = (j & 7) * 4;
+                                    const float du = __half2float(bu.d);
+                                    *ggml_cuda_mma::swizzle<stride_tile_K>(tile_K, i*stride_tile_K + 64 + 2*j + 0, i) = make_half2(du * bu.qs[uoff + 0], du * bu.qs[uoff + 1]);
+                                    *ggml_cuda_mma::swizzle<stride_tile_K>(tile_K, i*stride_tile_K + 64 + 2*j + 1, i) = make_half2(du * bu.qs[uoff + 2], du * bu.qs[uoff + 3]);
+                                    const block_q8_0 & br0 = brow[12 + (j >> 4)];
+                                    const block_q8_0 & br1 = brow[14 + (j >> 4)];
+                                    const int roff = (j & 15) * 2;
+                                    const float dr0 = __half2float(br0.d);
+                                    const float dr1 = __half2float(br1.d);
+                                    vr0 = make_float2(dr0 * br0.qs[roff], dr0 * br0.qs[roff + 1]);
+                                    vr1 = make_float2(dr1 * br1.qs[roff], dr1 * br1.qs[roff + 1]);
                                 } else {
                                     const void * row = (const void *) (K_h2 + i_KV * stride_K);
                                     *ggml_cuda_mma::swizzle<stride_tile_K>(tile_K, i*stride_tile_K + 64 + 2*j + 0, i) = fattn_k_eq_v_dequant2(row, k_eq_v_type, 4*j);
@@ -1158,6 +1194,29 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
                                 *ggml_cuda_mma::swizzle<stride_tile_V>(tile_V, i*stride_tile_V + 4*j + 1, i) = fattn_f8_e4m3x2_to_half2(v.x >> 16);
                                 *ggml_cuda_mma::swizzle<stride_tile_V>(tile_V, i*stride_tile_V + 4*j + 2, i) = fattn_f8_e4m3x2_to_half2(v.y & 0xFFFF);
                                 *ggml_cuda_mma::swizzle<stride_tile_V>(tile_V, i*stride_tile_V + 4*j + 3, i) = fattn_f8_e4m3x2_to_half2(v.y >> 16);
+                            } else {
+                                const half2 z = make_half2(0.0f, 0.0f);
+                                *ggml_cuda_mma::swizzle<stride_tile_V>(tile_V, i*stride_tile_V + 4*j + 0, i) = z;
+                                *ggml_cuda_mma::swizzle<stride_tile_V>(tile_V, i*stride_tile_V + 4*j + 1, i) = z;
+                                *ggml_cuda_mma::swizzle<stride_tile_V>(tile_V, i*stride_tile_V + 4*j + 2, i) = z;
+                                *ggml_cuda_mma::swizzle<stride_tile_V>(tile_V, i*stride_tile_V + 4*j + 3, i) = z;
+                            }
+                        }
+                        __syncthreads();
+                    } else if (k_eq_v_type == GGML_TYPE_Q8_0) {
+                        const int j = threadIdx.x;
+                        const int blk = (i0_start >> 5) + (j >> 2);
+                        const int off = (j & 3) * 8;
+#pragma unroll 1
+                        for (int i0 = 0; i0 < nbatch_fa; i0 += nwarps) {
+                            const int i = i0 + threadIdx.y;
+                            if (!oob_check || i < k_VKQ_sup) {
+                                const block_q8_0 & b = ((const block_q8_0 *) (V_h2 + (k_VKQ_0 + i) * stride_V))[blk];
+                                const float d = __half2float(b.d);
+                                *ggml_cuda_mma::swizzle<stride_tile_V>(tile_V, i*stride_tile_V + 4*j + 0, i) = make_half2(d * b.qs[off + 0], d * b.qs[off + 1]);
+                                *ggml_cuda_mma::swizzle<stride_tile_V>(tile_V, i*stride_tile_V + 4*j + 1, i) = make_half2(d * b.qs[off + 2], d * b.qs[off + 3]);
+                                *ggml_cuda_mma::swizzle<stride_tile_V>(tile_V, i*stride_tile_V + 4*j + 2, i) = make_half2(d * b.qs[off + 4], d * b.qs[off + 5]);
+                                *ggml_cuda_mma::swizzle<stride_tile_V>(tile_V, i*stride_tile_V + 4*j + 3, i) = make_half2(d * b.qs[off + 6], d * b.qs[off + 7]);
                             } else {
                                 const half2 z = make_half2(0.0f, 0.0f);
                                 *ggml_cuda_mma::swizzle<stride_tile_V>(tile_V, i*stride_tile_V + 4*j + 0, i) = z;
