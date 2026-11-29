@@ -523,6 +523,14 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
     }
 }
 
+static __device__ __forceinline__ half2 fattn_f8_e4m3x2_to_half2(const uint16_t x) {
+#if defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    return static_cast<half2>(__nv_cvt_fp8x2_to_halfraw2(x, __NV_E4M3));
+#else
+    return make_half2(ggml_cuda_f8_e4m3_to_fp32(x & 0xFF), ggml_cuda_f8_e4m3_to_fp32(x >> 8));
+#endif
+}
+
 template<int DKQ, int DV, int ncols1, int ncols2, int nwarps,
     bool use_logit_softcap, bool V_is_K_view, bool use_sparse, bool needs_fixup, bool is_fixup, bool last_iter, bool oob_check,
     typename T_A_KQ, typename T_B_KQ, typename T_C_KQ, typename T_A_VKQ, typename T_B_VKQ, typename T_C_VKQ,
@@ -560,7 +568,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         const int32_t * const __restrict__ k_eq_v_pos,
         const float2 k_eq_v_inv_freq,
         const float2 k_eq_v_w0,
-        const float2 k_eq_v_w1) {
+        const float2 k_eq_v_w1,
+        const bool   k_eq_v_f8) {
 #if defined(VOLTA_MMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
     constexpr int  warp_size       = ggml_cuda_get_physical_warp_size();
     constexpr int  ncols           = ncols1 * ncols2;
@@ -625,11 +634,33 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
             if constexpr (DKQ == 512 && DV == 512 && nbatch_K2 == 128 && swz && std::is_same_v<T_K, half2>) {
                 if (k_eq_v_pos != nullptr) {
                     if (k0_start == 128) {
-                        // K[256..512) == v_U[128..384) == K_h2[64..192)
-                        flash_attn_load_tile<warp_size, nwarps, nbatch_fa, 2*nbatch_K2, stride_tile_K, use_cp_async, oob_check, use_sparse, KV_indirection, swz, T_K, half2>
-                            (K_h2 + 64, tile_K, 128, stride_K, k_VKQ_0, k_VKQ_sup, indices);
-                        if (use_cp_async) {
-                            cp_async_wait_all();
+                        // K[256..512) == v_U[128..384)
+                        if (k_eq_v_f8) {
+                            const int j = threadIdx.x;
+#pragma unroll
+                            for (int i0 = 0; i0 < nbatch_fa; i0 += nwarps) {
+                                const int i = i0 + threadIdx.y;
+                                if (!oob_check || i < k_VKQ_sup) {
+                                    const uint16_t * row_u16 = (const uint16_t *) (K_h2 + (k_VKQ_0 + i) * stride_K) + 64;
+                                    const uint2 v = ((const uint2 *) row_u16)[j];
+                                    *ggml_cuda_mma::swizzle<stride_tile_K>(tile_K, i*stride_tile_K + 4*j + 0, i) = fattn_f8_e4m3x2_to_half2(v.x & 0xFFFF);
+                                    *ggml_cuda_mma::swizzle<stride_tile_K>(tile_K, i*stride_tile_K + 4*j + 1, i) = fattn_f8_e4m3x2_to_half2(v.x >> 16);
+                                    *ggml_cuda_mma::swizzle<stride_tile_K>(tile_K, i*stride_tile_K + 4*j + 2, i) = fattn_f8_e4m3x2_to_half2(v.y & 0xFFFF);
+                                    *ggml_cuda_mma::swizzle<stride_tile_K>(tile_K, i*stride_tile_K + 4*j + 3, i) = fattn_f8_e4m3x2_to_half2(v.y >> 16);
+                                } else {
+                                    const half2 z = make_half2(0.0f, 0.0f);
+                                    *ggml_cuda_mma::swizzle<stride_tile_K>(tile_K, i*stride_tile_K + 4*j + 0, i) = z;
+                                    *ggml_cuda_mma::swizzle<stride_tile_K>(tile_K, i*stride_tile_K + 4*j + 1, i) = z;
+                                    *ggml_cuda_mma::swizzle<stride_tile_K>(tile_K, i*stride_tile_K + 4*j + 2, i) = z;
+                                    *ggml_cuda_mma::swizzle<stride_tile_K>(tile_K, i*stride_tile_K + 4*j + 3, i) = z;
+                                }
+                            }
+                        } else {
+                            flash_attn_load_tile<warp_size, nwarps, nbatch_fa, 2*nbatch_K2, stride_tile_K, use_cp_async, oob_check, use_sparse, KV_indirection, swz, T_K, half2>
+                                (K_h2 + 64, tile_K, 128, stride_K, k_VKQ_0, k_VKQ_sup, indices);
+                            if (use_cp_async) {
+                                cp_async_wait_all();
+                            }
                         }
                     } else {
                         // K[0..256) == [RoPE(pos, w_R * v_R) | v_U[0..128)]
@@ -639,12 +670,21 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
                             const int i = i0 + threadIdx.y;
                             if (!oob_check || i < k_VKQ_sup) {
                                 const int64_t i_KV = k_VKQ_0 + i;
-                                const half2 * row = K_h2 + i_KV * stride_K;
-                                *ggml_cuda_mma::swizzle<stride_tile_K>(tile_K, i*stride_tile_K + 64 + j, i) = row[j];
-                                *ggml_cuda_mma::swizzle<stride_tile_K>(tile_K, i*stride_tile_K + 96 + j, i) = row[32 + j];
-
-                                const float2 vr0 = __half22float2(row[192 + j]);
-                                const float2 vr1 = __half22float2(row[224 + j]);
+                                float2 vr0, vr1;
+                                if (k_eq_v_f8) {
+                                    const uint16_t * row_u16 = (const uint16_t *) (K_h2 + i_KV * stride_K);
+                                    const uint32_t vu = ((const uint32_t *) row_u16)[j];
+                                    *ggml_cuda_mma::swizzle<stride_tile_K>(tile_K, i*stride_tile_K + 64 + 2*j + 0, i) = fattn_f8_e4m3x2_to_half2(vu & 0xFFFF);
+                                    *ggml_cuda_mma::swizzle<stride_tile_K>(tile_K, i*stride_tile_K + 64 + 2*j + 1, i) = fattn_f8_e4m3x2_to_half2(vu >> 16);
+                                    vr0 = __half22float2(fattn_f8_e4m3x2_to_half2(row_u16[192 + j]));
+                                    vr1 = __half22float2(fattn_f8_e4m3x2_to_half2(row_u16[224 + j]));
+                                } else {
+                                    const half2 * row = K_h2 + i_KV * stride_K;
+                                    *ggml_cuda_mma::swizzle<stride_tile_K>(tile_K, i*stride_tile_K + 64 + j, i) = row[j];
+                                    *ggml_cuda_mma::swizzle<stride_tile_K>(tile_K, i*stride_tile_K + 96 + j, i) = row[32 + j];
+                                    vr0 = __half22float2(row[192 + j]);
+                                    vr1 = __half22float2(row[224 + j]);
+                                }
                                 const float pos = (float) k_eq_v_pos[i_KV];
                                 float s0, c0, s1, c1;
                                 sincosf(pos * k_eq_v_inv_freq.x, &s0, &c0);
@@ -1027,13 +1067,46 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         if constexpr (nstages <= 1) {
             const int i0_diff = min(i0_stop, DV) - i0_start; // Only load the real head size from global memory.
             if (!V_is_K_view || i0_stop > 2*nbatch_K2) {
-                constexpr bool use_cp_async = nstages == 1;
-                flash_attn_load_tile<warp_size, nwarps, nbatch_fa, 2*nbatch_V2, stride_tile_V, use_cp_async, oob_check, use_sparse, KV_indirection, swz, T_V, half2>
-                    (V_h2 + i0_start/2, tile_V, i0_diff/2, stride_V, k_VKQ_0, k_VKQ_sup, indices);
-                if (use_cp_async) {
-                    cp_async_wait_all();
+                if constexpr (DKQ == 512 && DV == 512 && nbatch_V2 == 128 && swz && std::is_same_v<T_V, half2>) {
+                    if (k_eq_v_f8) {
+                        const int j = threadIdx.x;
+#pragma unroll
+                        for (int i0 = 0; i0 < nbatch_fa; i0 += nwarps) {
+                            const int i = i0 + threadIdx.y;
+                            if (!oob_check || i < k_VKQ_sup) {
+                                const uint16_t * row_u16 = (const uint16_t *) (V_h2 + (k_VKQ_0 + i) * stride_V) + i0_start/2;
+                                const uint2 v = ((const uint2 *) row_u16)[j];
+                                *ggml_cuda_mma::swizzle<stride_tile_V>(tile_V, i*stride_tile_V + 4*j + 0, i) = fattn_f8_e4m3x2_to_half2(v.x & 0xFFFF);
+                                *ggml_cuda_mma::swizzle<stride_tile_V>(tile_V, i*stride_tile_V + 4*j + 1, i) = fattn_f8_e4m3x2_to_half2(v.x >> 16);
+                                *ggml_cuda_mma::swizzle<stride_tile_V>(tile_V, i*stride_tile_V + 4*j + 2, i) = fattn_f8_e4m3x2_to_half2(v.y & 0xFFFF);
+                                *ggml_cuda_mma::swizzle<stride_tile_V>(tile_V, i*stride_tile_V + 4*j + 3, i) = fattn_f8_e4m3x2_to_half2(v.y >> 16);
+                            } else {
+                                const half2 z = make_half2(0.0f, 0.0f);
+                                *ggml_cuda_mma::swizzle<stride_tile_V>(tile_V, i*stride_tile_V + 4*j + 0, i) = z;
+                                *ggml_cuda_mma::swizzle<stride_tile_V>(tile_V, i*stride_tile_V + 4*j + 1, i) = z;
+                                *ggml_cuda_mma::swizzle<stride_tile_V>(tile_V, i*stride_tile_V + 4*j + 2, i) = z;
+                                *ggml_cuda_mma::swizzle<stride_tile_V>(tile_V, i*stride_tile_V + 4*j + 3, i) = z;
+                            }
+                        }
+                        __syncthreads();
+                    } else {
+                        constexpr bool use_cp_async = nstages == 1;
+                        flash_attn_load_tile<warp_size, nwarps, nbatch_fa, 2*nbatch_V2, stride_tile_V, use_cp_async, oob_check, use_sparse, KV_indirection, swz, T_V, half2>
+                            (V_h2 + i0_start/2, tile_V, i0_diff/2, stride_V, k_VKQ_0, k_VKQ_sup, indices);
+                        if (use_cp_async) {
+                            cp_async_wait_all();
+                        }
+                        __syncthreads();
+                    }
+                } else {
+                    constexpr bool use_cp_async = nstages == 1;
+                    flash_attn_load_tile<warp_size, nwarps, nbatch_fa, 2*nbatch_V2, stride_tile_V, use_cp_async, oob_check, use_sparse, KV_indirection, swz, T_V, half2>
+                        (V_h2 + i0_start/2, tile_V, i0_diff/2, stride_V, k_VKQ_0, k_VKQ_sup, indices);
+                    if (use_cp_async) {
+                        cp_async_wait_all();
+                    }
+                    __syncthreads();
                 }
-                __syncthreads();
             }
         }
         const int tile_V_offset_i = !V_is_K_view || i0_stop > 2*nbatch_K2 ? 0 : i0_start/2;
@@ -1089,7 +1162,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         stride_K, stride_V, stride_mask,
         tile_Q, tile_K, tile_V, tile_mask,
         Q_B, VKQ_C, KQ_max, KQ_rowsum, kb0, kb0_next,
-        k_eq_v_pos, k_eq_v_inv_freq, k_eq_v_w0, k_eq_v_w1);
+        k_eq_v_pos, k_eq_v_inv_freq, k_eq_v_w0, k_eq_v_w1, k_eq_v_f8);
     NO_DEVICE_CODE;
 #endif // defined(VOLTA_MMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
 }
@@ -1276,7 +1349,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         const float   * const __restrict__ k_eq_v_norm_r,
         const float   k_eq_v_freq_base,
         const float   k_eq_v_freq_scale,
-        const int32_t k_eq_v_n_dims) {
+        const int32_t k_eq_v_n_dims,
+        const bool    k_eq_v_f8) {
 #if defined(VOLTA_MMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
     //In this kernel Q, K, V are matrices while i, j, k are matrix indices.
 
@@ -1484,7 +1558,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
                  T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, T_K, T_V>
                 (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
                  ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
-                 KQ_max, KQ_rowsum, jt, kb0, kb0_next, k_VKQ_sup, causal_q_pos, causal_k_pos, k_eq_v_pos, k_eq_v_inv_freq, k_eq_v_w0, k_eq_v_w1);
+                 KQ_max, KQ_rowsum, jt, kb0, kb0_next, k_VKQ_sup, causal_q_pos, causal_k_pos, k_eq_v_pos, k_eq_v_inv_freq, k_eq_v_w0, k_eq_v_w1, k_eq_v_f8);
             kb0 = kb0_next;
         }
         constexpr bool last_iter = true;
@@ -1494,7 +1568,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
              T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, T_K, T_V>
             (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
              ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
-             KQ_max, KQ_rowsum, jt, kb0, kb0, k_VKQ_sup, causal_q_pos, causal_k_pos, k_eq_v_pos, k_eq_v_inv_freq, k_eq_v_w0, k_eq_v_w1);
+             KQ_max, KQ_rowsum, jt, kb0, kb0, k_VKQ_sup, causal_q_pos, causal_k_pos, k_eq_v_pos, k_eq_v_inv_freq, k_eq_v_w0, k_eq_v_w1, k_eq_v_f8);
     } else if constexpr (ncols2 == 1 || use_sparse) {
         constexpr bool oob_check = true;
         for (; kb0 < kb0_stop-1; ++kb0) {
@@ -1505,7 +1579,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
                  T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, T_K, T_V>
                 (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
                  ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
-                 KQ_max, KQ_rowsum, jt, kb0, kb0 + 1, k_VKQ_sup, causal_q_pos, causal_k_pos, k_eq_v_pos, k_eq_v_inv_freq, k_eq_v_w0, k_eq_v_w1);
+                 KQ_max, KQ_rowsum, jt, kb0, kb0 + 1, k_VKQ_sup, causal_q_pos, causal_k_pos, k_eq_v_pos, k_eq_v_inv_freq, k_eq_v_w0, k_eq_v_w1, k_eq_v_f8);
         }
         constexpr bool last_iter = true;
         const     int  k_VKQ_sup = ne11 - kb0*nbatch_fa;
@@ -1514,7 +1588,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
               T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, T_K, T_V>
             (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
              ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
-             KQ_max, KQ_rowsum, jt, kb0, kb0, k_VKQ_sup, causal_q_pos, causal_k_pos, k_eq_v_pos, k_eq_v_inv_freq, k_eq_v_w0, k_eq_v_w1);
+             KQ_max, KQ_rowsum, jt, kb0, kb0, k_VKQ_sup, causal_q_pos, causal_k_pos, k_eq_v_pos, k_eq_v_inv_freq, k_eq_v_w0, k_eq_v_w1, k_eq_v_f8);
     } else {
         constexpr bool oob_check = false;
         for (; kb0 < kb0_stop-1; ++kb0) {
@@ -1525,7 +1599,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
                  T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, T_K, T_V>
                 (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
                  ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
-                 KQ_max, KQ_rowsum, jt, kb0, kb0 + 1, k_VKQ_sup, causal_q_pos, causal_k_pos, k_eq_v_pos, k_eq_v_inv_freq, k_eq_v_w0, k_eq_v_w1);
+                 KQ_max, KQ_rowsum, jt, kb0, kb0 + 1, k_VKQ_sup, causal_q_pos, causal_k_pos, k_eq_v_pos, k_eq_v_inv_freq, k_eq_v_w0, k_eq_v_w1, k_eq_v_f8);
         }
         constexpr bool last_iter = true;
         constexpr int  k_VKQ_sup = nbatch_fa;
@@ -1534,7 +1608,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
              T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, T_K, T_V>
             (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
              ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
-             KQ_max, KQ_rowsum, jt, kb0, kb0, k_VKQ_sup, causal_q_pos, causal_k_pos, k_eq_v_pos, k_eq_v_inv_freq, k_eq_v_w0, k_eq_v_w1);
+             KQ_max, KQ_rowsum, jt, kb0, kb0, k_VKQ_sup, causal_q_pos, causal_k_pos, k_eq_v_pos, k_eq_v_inv_freq, k_eq_v_w0, k_eq_v_w1, k_eq_v_f8);
     }
 
     // With multi-stage loading there is no __syncthreads at the end of the iter,
@@ -2002,7 +2076,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         scale, slope, logit_softcap, ne01, ne02, gqa_ratio,
         stride_Q1, stride_Q2, stride_K, stride_V, stride_mask,
         jt, kb0_start, kb0_stop, kb0_max, causal_q_pos, causal_k_pos, chunk_meta, chunk_flags,
-        k_eq_v_pos, k_eq_v_norm_r, k_eq_v_freq_base, k_eq_v_freq_scale, k_eq_v_n_dims);
+        k_eq_v_pos, k_eq_v_norm_r, k_eq_v_freq_base, k_eq_v_freq_scale, k_eq_v_n_dims, k_eq_v_f8);
     NO_DEVICE_CODE;
 #endif // defined(VOLTA_MMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
 }
@@ -2184,13 +2258,13 @@ static __global__ void flash_attn_ext_f16(
             flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, T_K, T_V>
                 (Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
                  ne01, ne02, gqa_ratio, ne11, s01, s02, s11, stride_V, s31, jt, zt_gqa, kb0_rot, kb0_rot + kb0_stop - kb0_start, kb0_max, causal_q_pos, causal_k_pos, chunk_meta_k, chunk_flags,
-                 k_eq_v_pos_s, bias.k_eq_v_norm_r, bias.k_eq_v_freq_base, bias.k_eq_v_freq_scale, bias.k_eq_v_n_dims);
+                 k_eq_v_pos_s, bias.k_eq_v_norm_r, bias.k_eq_v_freq_base, bias.k_eq_v_freq_scale, bias.k_eq_v_n_dims, bias.k_eq_v_f8);
         } else {
             constexpr bool needs_fixup = true; // CUDA block is missing the beginning of a tile.
             flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, T_K, T_V>
                 (Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
                  ne01, ne02, gqa_ratio, ne11, s01, s02, s11, stride_V, s31, jt, zt_gqa, kb0_rot, kb0_rot + kb0_stop - kb0_start, kb0_max, causal_q_pos, causal_k_pos, nullptr, 0,
-                 k_eq_v_pos_s, bias.k_eq_v_norm_r, bias.k_eq_v_freq_base, bias.k_eq_v_freq_scale, bias.k_eq_v_n_dims);
+                 k_eq_v_pos_s, bias.k_eq_v_norm_r, bias.k_eq_v_freq_base, bias.k_eq_v_freq_scale, bias.k_eq_v_n_dims, bias.k_eq_v_f8);
         }
 
         kbc += iter_k;
@@ -2240,7 +2314,7 @@ static __global__ void flash_attn_ext_f16(
     flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, T_K, T_V>
         (Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
          ne01, ne02, gqa_ratio, ne11, s01, s02, s11, stride_V, s31, jt, zt_gqa, kb0_rot, kb0_rot + kb0_stop - kb0_start, kb0_max, causal_q_pos, causal_k_pos, nullptr, 0,
-         k_eq_v_pos_s, bias.k_eq_v_norm_r, bias.k_eq_v_freq_base, bias.k_eq_v_freq_scale, bias.k_eq_v_n_dims);
+         k_eq_v_pos_s, bias.k_eq_v_norm_r, bias.k_eq_v_freq_base, bias.k_eq_v_freq_scale, bias.k_eq_v_n_dims, bias.k_eq_v_f8);
 #else
     GGML_UNUSED_VARS(Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, KV_max_ptr, KV_rows_ptr, dst_ptr, dst_meta_ptr, scale,
         max_bias, m0, m1, n_head_log2, logit_softcap,

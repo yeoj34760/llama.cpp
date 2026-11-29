@@ -30,16 +30,17 @@ struct fattn_indexed_bias {
     const int32_t * causal_k_pos;
     float2        * chunk_meta;  // per-(seq, q, head) (max, rowsum) for chunked online merge
     int32_t         chunk_flags; // bit 0: first chunk, bit 1: last chunk
-    // in-kernel F16 k_eq_v_rope (DKQ=512, DV=512, n_rot=128) to avoid F16 scratch copy
+    // in-kernel F16/F8_E4M3 k_eq_v_rope (DKQ=512, DV=512, n_rot=128) to avoid F16 scratch copy
     const int32_t * k_eq_v_pos;
     const float   * k_eq_v_norm_r;
     int64_t         k_eq_v_pos_s1;
     float           k_eq_v_freq_base;
     float           k_eq_v_freq_scale;
     int32_t         k_eq_v_n_dims;
+    bool            k_eq_v_f8;
 
     __device__ fattn_indexed_bias for_head(int64_t first_query, int head) const {
-        return {table + first_query*query_stride + head*n_bins, indices + first_query*n_keys, n_bins, n_keys, query_stride, causal_q_pos, causal_k_pos, chunk_meta, chunk_flags, k_eq_v_pos, k_eq_v_norm_r, k_eq_v_pos_s1, k_eq_v_freq_base, k_eq_v_freq_scale, k_eq_v_n_dims};
+        return {table + first_query*query_stride + head*n_bins, indices + first_query*n_keys, n_bins, n_keys, query_stride, causal_q_pos, causal_k_pos, chunk_meta, chunk_flags, k_eq_v_pos, k_eq_v_norm_r, k_eq_v_pos_s1, k_eq_v_freq_base, k_eq_v_freq_scale, k_eq_v_n_dims, k_eq_v_f8};
     }
 
     __device__ float add(float mask, int query, int key) const {
@@ -1517,7 +1518,7 @@ void launch_fattn(
 
     const bool has_k_eq_v_rope = ggml_flash_attn_ext_has_k_eq_v_rope(KQV);
     const bool inline_k_eq_v_rope = has_k_eq_v_rope &&
-            K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16 &&
+            (K->type == GGML_TYPE_F16 || K->type == GGML_TYPE_F8_E4M3) && K->type == V->type &&
             K->ne[0] == 512 && V->ne[0] == 512 &&
             ggml_get_op_params_i32(KQV, 6) == 128 &&
             ampere_mma_available(cc) && stream_k && !use_sparse && !kv_rows;
@@ -2012,7 +2013,8 @@ void launch_fattn(
                                inline_k_eq_v_rope ? (int64_t) (KQV->src[8]->nb[1] / sizeof(int32_t)) : 0,
                                inline_k_eq_v_rope ? ggml_get_op_params_f32(KQV, 8) : 0.0f,
                                inline_k_eq_v_rope ? ggml_get_op_params_f32(KQV, 9) : 0.0f,
-                               inline_k_eq_v_rope ? ggml_get_op_params_i32(KQV, 7) : 0}
+                               inline_k_eq_v_rope ? ggml_get_op_params_i32(KQV, 7) : 0,
+                               inline_k_eq_v_rope && K->type == GGML_TYPE_F8_E4M3}
         );
         CUDA_CHECK(cudaGetLastError());
 
