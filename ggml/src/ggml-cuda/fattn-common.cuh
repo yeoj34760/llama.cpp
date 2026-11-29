@@ -30,9 +30,16 @@ struct fattn_indexed_bias {
     const int32_t * causal_k_pos;
     float2        * chunk_meta;  // per-(seq, q, head) (max, rowsum) for chunked online merge
     int32_t         chunk_flags; // bit 0: first chunk, bit 1: last chunk
+    // in-kernel F16 k_eq_v_rope (DKQ=512, DV=512, n_rot=128) to avoid F16 scratch copy
+    const int32_t * k_eq_v_pos;
+    const float   * k_eq_v_norm_r;
+    int64_t         k_eq_v_pos_s1;
+    float           k_eq_v_freq_base;
+    float           k_eq_v_freq_scale;
+    int32_t         k_eq_v_n_dims;
 
     __device__ fattn_indexed_bias for_head(int64_t first_query, int head) const {
-        return {table + first_query*query_stride + head*n_bins, indices + first_query*n_keys, n_bins, n_keys, query_stride, causal_q_pos, causal_k_pos, chunk_meta, chunk_flags};
+        return {table + first_query*query_stride + head*n_bins, indices + first_query*n_keys, n_bins, n_keys, query_stride, causal_q_pos, causal_k_pos, chunk_meta, chunk_flags, k_eq_v_pos, k_eq_v_norm_r, k_eq_v_pos_s1, k_eq_v_freq_base, k_eq_v_freq_scale, k_eq_v_n_dims};
     }
 
     __device__ float add(float mask, int query, int key) const {
@@ -1509,6 +1516,11 @@ void launch_fattn(
     size_t dst_tmp_meta_cap = 0;
 
     const bool has_k_eq_v_rope = ggml_flash_attn_ext_has_k_eq_v_rope(KQV);
+    const bool inline_k_eq_v_rope = has_k_eq_v_rope &&
+            K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16 &&
+            K->ne[0] == 512 && V->ne[0] == 512 &&
+            ggml_get_op_params_i32(KQV, 6) == 128 &&
+            ampere_mma_available(cc) && stream_k && !use_sparse && !kv_rows;
 
     const auto kv_overlap = (!has_k_eq_v_rope && need_f16_K && need_f16_V && K->type != GGML_TYPE_F16 && !V_is_K_view)
             ? ggml_cuda_flash_attn_ext_get_kv_overlap(K, V)
@@ -1517,7 +1529,7 @@ void launch_fattn(
     // Cap per-device F16 scratch by chunking along n_kv with online softmax merge.
     constexpr size_t FATTN_SCRATCH_TARGET_BYTES = 16ULL * 1024 * 1024;
     size_t scratch_bytes_per_row = 0;
-    if (has_k_eq_v_rope) {
+    if (has_k_eq_v_rope && !inline_k_eq_v_rope) {
         const int32_t n_rot = ggml_get_op_params_i32(KQV, 6);
         scratch_bytes_per_row = (size_t) (K->ne[0] + n_rot) * K->ne[2] * K->ne[3] * sizeof(half);
     } else if (kv_overlap.valid) {
@@ -1614,7 +1626,13 @@ void launch_fattn(
         size_t nb22 = V->nb[2];
         size_t nb23 = V->nb[3];
 
-        if (has_k_eq_v_rope) {
+        if (inline_k_eq_v_rope) {
+            // Read F16 [v_U | v_R] directly in kernel and compute k_R = RoPE(pos, w_R * v_R) on the fly.
+            V_data = K_data;
+            nb21   = nb11;
+            nb22   = nb12;
+            nb23   = nb13;
+        } else if (has_k_eq_v_rope) {
             const int32_t n_rot      = ggml_get_op_params_i32(KQV, 6);
             const int32_t n_dims     = ggml_get_op_params_i32(KQV, 7);
             const float   freq_base  = ggml_get_op_params_f32(KQV, 8);
@@ -1988,7 +2006,13 @@ void launch_fattn(
                                has_causal_pos ? (const int32_t *) KQV->src[6]->data : nullptr,
                                has_causal_pos ? ((const int32_t *) KQV->src[8]->data + k_off) : nullptr,
                                kernel_chunk_meta,
-                               kernel_chunk_flags}
+                               kernel_chunk_flags,
+                               inline_k_eq_v_rope ? ((const int32_t *) KQV->src[8]->data + k_off) : nullptr,
+                               inline_k_eq_v_rope ? (const float *) KQV->src[9]->data : nullptr,
+                               inline_k_eq_v_rope ? (int64_t) (KQV->src[8]->nb[1] / sizeof(int32_t)) : 0,
+                               inline_k_eq_v_rope ? ggml_get_op_params_f32(KQV, 8) : 0.0f,
+                               inline_k_eq_v_rope ? ggml_get_op_params_f32(KQV, 9) : 0.0f,
+                               inline_k_eq_v_rope ? ggml_get_op_params_i32(KQV, 7) : 0}
         );
         CUDA_CHECK(cudaGetLastError());
 
