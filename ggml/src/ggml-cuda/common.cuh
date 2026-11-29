@@ -971,6 +971,30 @@ static __host__ __device__ __forceinline__ float ggml_cuda_f8_e4m3_to_fp32(uint8
 #endif // defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 }
 
+static __device__ __forceinline__ half ggml_cuda_f8_e4m3_to_fp16(uint8_t x) {
+#if defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    return static_cast<half>(__nv_cvt_fp8_to_halfraw(x, __NV_E4M3));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    const uint16_t sign   = (uint16_t)(x & 0x80u) << 8;
+    const uint16_t mag    = (uint16_t)(x & 0x7Fu);
+    const uint16_t u_norm = (uint16_t)((mag << 7) + (8u << 10));
+    const uint16_t u_sub  = __half_as_ushort(__hsub(__ushort_as_half((uint16_t)(0x2400u | (mag << 7))), __ushort_as_half(0x2400u)));
+    uint16_t u = (mag >= 8u) ? u_norm : u_sub;
+    u = (mag == 0x7Fu) ? 0x7E00u : u;
+    return __ushort_as_half(sign | u);
+#else
+    return __float2half(ggml_cuda_f8_e4m3_to_fp32(x));
+#endif
+}
+
+static __device__ __forceinline__ half2 ggml_cuda_f8_e4m3x2_to_half2(uint16_t x) {
+#if defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    return static_cast<half2>(__nv_cvt_fp8x2_to_halfraw2(x, __NV_E4M3));
+#else
+    return make_half2(ggml_cuda_f8_e4m3_to_fp16(x & 0xFFu), ggml_cuda_f8_e4m3_to_fp16(x >> 8));
+#endif
+}
+
 static __host__ __device__ __forceinline__ uint8_t ggml_cuda_fp32_to_f8_e4m3(float x) {
 #if defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     return __nv_cvt_float_to_fp8(x, __NV_SATFINITE, __NV_E4M3);

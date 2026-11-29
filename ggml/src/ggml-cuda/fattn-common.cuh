@@ -225,17 +225,22 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_f8_e4m3(
 
 #pragma unroll
     for (int k_KQ_0 = 0; k_KQ_0 < D; k_KQ_0 += nthreads*4) {
+#ifdef V_DOT2_F32_F16_AVAILABLE
+        uint16_t tmp16[2];
+        ggml_cuda_memcpy_1<sizeof(tmp16)>(tmp16, K_f8 + k_KQ_0 + (threadIdx.x % nthreads)*4);
+        const half2 * Q_h2 = (const half2 *) Q_v + k_KQ_0/(2*nthreads);
+        const float2 p0 = __half22float2(__hmul2(ggml_cuda_f8_e4m3x2_to_half2(tmp16[0]), Q_h2[0]));
+        const float2 p1 = __half22float2(__hmul2(ggml_cuda_f8_e4m3x2_to_half2(tmp16[1]), Q_h2[1]));
+        sum += (p0.x + p0.y) + (p1.x + p1.y);
+#else
         uint8_t tmp[4];
         ggml_cuda_memcpy_1<sizeof(tmp)>(tmp, K_f8 + k_KQ_0 + (threadIdx.x % nthreads)*4);
 #pragma unroll
         for (int k_KQ_1 = 0; k_KQ_1 < 4; ++k_KQ_1) {
             const float k = ggml_cuda_f8_e4m3_to_fp32(tmp[k_KQ_1]);
-#ifdef V_DOT2_F32_F16_AVAILABLE
-            sum += k * __half2float(((const half *) Q_v)[k_KQ_0/nthreads + k_KQ_1]);
-#else
             sum += k * ((const float *) Q_v)[k_KQ_0/nthreads + k_KQ_1];
-#endif // V_DOT2_F32_F16_AVAILABLE
         }
+#endif // V_DOT2_F32_F16_AVAILABLE
     }
 
     return sum;

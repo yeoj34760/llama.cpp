@@ -533,14 +533,18 @@ static void rms_norm_f32_dispatch(
     if (vec) {
         if (n4 <= 32) {
             RMS_NORM_LAUNCH(32,   1, true);
+        } else if (n4 <= 64) {
+            RMS_NORM_LAUNCH(32,   2, true);
         } else if (n4 <= 128) {
-            RMS_NORM_LAUNCH(128,  1, true);
+            RMS_NORM_LAUNCH(32,   4, true);
         } else if (n4 <= 256) {
             RMS_NORM_LAUNCH(256,  1, true);
         } else if (n4 <= 512) {
             RMS_NORM_LAUNCH(512,  1, true);
         } else if (n4 <= 1024) {
             RMS_NORM_LAUNCH(1024, 1, true);
+        } else if (n4 <= 1536) {
+            RMS_NORM_LAUNCH(512,  3, true);
         } else if (n4 <= 4096) {
             RMS_NORM_LAUNCH(1024, 4, true);
         } else {
